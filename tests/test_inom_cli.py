@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,11 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib import error, request
 from zoneinfo import ZoneInfoNotFoundError
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
 
 from inom_cli import __version__
 from inom_cli.cli import dates, entries, execute, has_ticket_id, main, parser, resolve_catalog
@@ -279,6 +285,28 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(AuthenticationError):
                 self.client._post({'action': 'test'})
         self.assertTrue(fp.closed)
+
+    def test_post_handles_http_403_500_urlerror_and_timeout(self):
+        fp_403 = io.BytesIO(b'forbidden')
+        err_403 = error.HTTPError('https://example.invalid/api', 403, 'Forbidden', {}, fp_403)
+        with patch('inom_cli.api._open_url', side_effect=err_403):
+            with self.assertRaises(AuthenticationError):
+                self.client._post({'action': 'test'})
+        self.assertTrue(fp_403.closed)
+
+        fp_500 = io.BytesIO(b'server error')
+        err_500 = error.HTTPError('https://example.invalid/api', 500, 'Server Error', {}, fp_500)
+        with patch('inom_cli.api._open_url', side_effect=err_500):
+            with self.assertRaises(InomError) as raised:
+                self.client._post({'action': 'test'})
+        self.assertNotIsInstance(raised.exception, AuthenticationError)
+        self.assertIn('500', str(raised.exception))
+        self.assertTrue(fp_500.closed)
+
+        for exc in (error.URLError('network down'), TimeoutError('timed out')):
+            with self.subTest(exc=type(exc).__name__), patch('inom_cli.api._open_url', side_effect=exc):
+                with self.assertRaises(InomError):
+                    self.client._post({'action': 'test'})
 
     def test_write_cache_tightens_default_cache_dir_permissions(self):
         default_cache = _default_cache_path()
@@ -690,6 +718,81 @@ class CLITests(unittest.TestCase):
         self.client.request.assert_called_once_with('TicketsAllNew', page=2, type=1, boolListType=False)
         with self.assertRaises(ValueError):
             self.run_cli('passes', 'list', '--page', '0')
+
+    def test_passes_cancel_forwards_delete_ticket(self):
+        self.assertIs(self.run_cli('passes', 'cancel', '12345'), self.client.request.return_value)
+        self.client.request.assert_called_once_with('DeleteTicket', ticket_id='12345')
+
+    def test_dict_commands_forward_all_kinds(self):
+        for args, expected in (
+            (['dict', 'delivery'], call('getDeliveryTypes')),
+            (['dict', 'visitor-types'], call('getVisitorTypes')),
+            (['dict', 'transport-types'], call('getTypesTransport')),
+            (['dict', 'brands'], call('getBrand2', transport_type=0, bool=False)),
+            (['dict', 'trucks', '--type', '1'], call('getTruck', type=1)),
+            (['dict', 'trucks', '--type', '5'], call('getTruck', type=5)),
+        ):
+            with self.subTest(args=args):
+                self.client.request.reset_mock()
+                self.assertIs(self.run_cli(*args), self.client.request.return_value)
+                self.assertEqual(self.client.request.call_args_list, [expected])
+
+    def test_cars_and_visitors_commands_forward_requests(self):
+        for args, expected in (
+            (['cars', 'list'], call('getIndexCars')),
+            (['visitors', 'list'], call('getVisitors')),
+            (['visitors', 'quota'], call('getAllowVisitors')),
+            (['visitors', 'history'], call('getHistoryVisitors')),
+            (['visitors', 'remove', '12345'], call('deleteVisitors', guest_id='12345')),
+        ):
+            with self.subTest(args=args):
+                self.client.request.reset_mock()
+                self.assertIs(self.run_cli(*args), self.client.request.return_value)
+                self.assertEqual(self.client.request.call_args_list, [expected])
+
+    def test_visitors_add_rejects_invalid_json_and_failed_check_blocks_create(self):
+        for payload in ('{invalid', '[]'):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    self.run_cli('visitors', 'add', '--data', payload)
+                self.client.request.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'HOME': directory}, clear=True):
+            cache = Path(directory) / 'cache' / 'session.json'
+            client = InomClient('9123456789', password='pw', cache_path=cache)
+            client._write_cache({'token': 'secret-token', 'account_id': 123})
+            with patch.object(client, '_post', return_value={'errors': ['invalid']}) as post:
+                args = parser().parse_args(['visitors', 'add', '--data', '{"fio":"Guest"}'])
+                with self.assertRaisesRegex(InomError, 'invalid'):
+                    execute(args, client)
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[0]['action'], 'postVisitorsCheckData')
+
+    def test_main_returns_exit_code_1_with_error_prefix_on_failures(self):
+        with patch('inom_cli.cli.InomClient', return_value=self.client), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.client.request.side_effect = InomError('boom')
+            self.assertEqual(main(['profile']), 1)
+        self.assertIn('Ошибка: boom', err.getvalue())
+
+        with patch('inom_cli.cli.InomClient', return_value=self.client), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(['passes', 'list', '--page', '0']), 1)
+        self.assertTrue(err.getvalue().startswith('Ошибка:'))
+
+
+class PackagingTests(unittest.TestCase):
+    def test_pyproject_references_dynamic_package_version(self):
+        pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+        text = pyproject.read_text(encoding='utf-8')
+        if tomllib is not None:
+            data = tomllib.loads(text)
+            self.assertIn('version', data['project']['dynamic'])
+            self.assertEqual(data['tool']['setuptools']['dynamic']['version'],
+                             {'attr': 'inom_cli.__version__'})
+        else:
+            self.assertRegex(text, r'(?m)^dynamic\s*=\s*\[\s*"version"\s*\]')
+            self.assertRegex(text, r'(?m)^version\s*=\s*\{\s*attr\s*=\s*"inom_cli\.__version__"\s*\}')
 
 
 if __name__ == '__main__':
