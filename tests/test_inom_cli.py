@@ -4,14 +4,17 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+from urllib import error, request
 
 from inom_cli.cli import execute, main, parser
 
-from inom_cli.api import AuthenticationError, InomClient, InomError, parse_json, redact
+from inom_cli.api import (AuthenticationError, InomClient, InomError, MAX_RESPONSE_BYTES,
+                          _default_cache_path, _NoRedirectHandler, parse_json, redact)
 
 from inom_cli.plates import normalize_plate, parse_plate
 
@@ -144,7 +147,8 @@ class ClientTests(unittest.TestCase):
             run.return_value.stdout = 'password-value\nother: metadata\n'
             self.assertEqual(self.client.authenticate()['token'], 'secret-token')
             run.assert_called_once()
-            self.assertEqual(run.call_args.args[0], ['pass', 'show', 'inom/account'])
+            self.assertEqual(run.call_args.args[0], ['pass', 'show', '--', 'inom/account'])
+            self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
             post.assert_called_once_with({'action': 'GetTokenNew', 'login': '9123456789', 'password': 'password-value'})
         self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.cache.parent.stat().st_mode & 0o777, 0o700)
@@ -187,11 +191,112 @@ class ClientTests(unittest.TestCase):
     def test_network_post_encodes_fields_and_parses_notice(self):
         response = unittest.mock.MagicMock()
         response.__enter__.return_value.read.return_value = b'Notice: test\n{"success":true}'
-        with patch('inom_cli.api.request.urlopen', return_value=response) as urlopen:
+        with patch('inom_cli.api._open_url', return_value=response) as urlopen:
             self.assertEqual(self.client._post({'method': 'Example', 'q': 'a b'}), {'success': True})
         req = urlopen.call_args.args[0]
         self.assertEqual(req.get_method(), 'POST')
         self.assertEqual(json.loads(req.data.decode()), {'info': {'method': 'Example', 'q': 'a b'}})
+        response.__enter__.return_value.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+
+    def test_endpoint_rejects_unsafe_urls(self):
+        for endpoint in ('http://example.com', 'file:///tmp/file', '', '  ',
+                         'https://example.com/a b', 'https://example.com/\npath'):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(InomError, 'https://'):
+                InomClient('9123456789', endpoint=endpoint)
+        self.assertEqual(InomClient('9123456789', endpoint='  https://example.com  ').endpoint,
+                         'https://example.com')
+
+    def test_redirect_is_rejected_without_following(self):
+        handler = _NoRedirectHandler()
+        req = request.Request('https://example.invalid/api', data=b'{}', method='POST')
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                fp = io.BytesIO(b'redirect')
+                with self.assertRaisesRegex(InomError, 'редиректы отключены'):
+                    getattr(handler, f'http_error_{status}')(req, fp, status, 'Redirect', {'Location': 'https://other.invalid/'})
+                self.assertTrue(fp.closed)
+                opener = request.build_opener(_NoRedirectHandler)
+                fp2 = io.BytesIO(b'redirect')
+                with self.assertRaisesRegex(InomError, 'редиректы отключены'):
+                    opener.error('http', req, fp2, status, 'Redirect', {'Location': 'https://other.invalid/'})
+                self.assertTrue(fp2.closed)
+
+    def test_http_error_closes_response_before_raising(self):
+        fp = io.BytesIO(b'unauthorized')
+        http_err = error.HTTPError('https://example.invalid/api', 401, 'Unauthorized', {}, fp)
+        with patch('inom_cli.api._open_url', side_effect=http_err):
+            with self.assertRaises(AuthenticationError):
+                self.client._post({'action': 'test'})
+        self.assertTrue(fp.closed)
+
+    def test_write_cache_tightens_default_cache_dir_permissions(self):
+        default_cache = _default_cache_path()
+        default_cache.parent.mkdir(parents=True, exist_ok=True)
+        default_cache.parent.chmod(0o755)
+        client = InomClient('9123456789', pass_entry='inom/account')
+        client._write_cache({'token': 'tok', 'account_id': 123})
+        self.assertEqual(default_cache.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(default_cache.stat().st_mode & 0o777, 0o600)
+
+    def test_oversized_response_is_rejected(self):
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'x' * (MAX_RESPONSE_BYTES + 1)
+        with patch('inom_cli.api._open_url', return_value=response):
+            with self.assertRaisesRegex(InomError, 'превышает допустимый размер'):
+                self.client._post({})
+
+    def test_pass_rejects_directory_paths_and_tree_output(self):
+        for entry in ('account/', 'inom/account/ ', '  '):
+            with self.subTest(entry=entry), patch('inom_cli.api.subprocess.run') as run:
+                self.client.pass_entry = entry
+                with self.assertRaises(InomError):
+                    self.client._password()
+                run.assert_not_called()
+        for entry in ('inom/account', ' inom/account '):
+            with self.subTest(entry=entry):
+                self.client.pass_entry = entry
+                with patch('inom_cli.api.subprocess.run') as run:
+                    run.return_value.stdout = 'inom/account\n└── child\n'
+                    with self.assertRaisesRegex(InomError, 'каталогом'):
+                        self.client._password()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], ['pass', 'show', '--', 'inom/account'])
+                    self.assertEqual(run.call_args.kwargs.get('stdin'), subprocess.DEVNULL)
+
+    def test_fifo_cache_returns_none(self):
+        self.cache.parent.mkdir()
+        os.mkfifo(self.cache, 0o600)
+        self.cache.chmod(0o600)
+        self.assertIsNone(self.client._read_cache())
+
+    def test_xdg_paths_are_dynamic_and_absolute_only(self):
+        self.assertEqual(_default_cache_path(), self.home / '.cache/inom/session.json')
+        os.environ['XDG_CACHE_HOME'] = str(self.home / 'custom-cache')
+        self.assertEqual(InomClient('9123456789').cache_path, self.home / 'custom-cache/inom/session.json')
+        other_home = self.home / 'other'
+        os.environ.update(HOME=str(other_home), XDG_CACHE_HOME='relative', XDG_CONFIG_HOME='relative')
+        self.write_config(other_home / '.config/inom/config.json', login='9111111111')
+        self.assertEqual(_default_cache_path(), other_home / '.cache/inom/session.json')
+        self.assertEqual(InomClient().login, '9111111111')
+
+    def test_config_string_values_are_stripped(self):
+        config = self.write_config(self.home / 'config.json', login=' 9111111111 ',
+                                   pass_entry=' entry ', endpoint=' https://example.invalid/ ',
+                                   cache_path=f' {self.cache} ')
+        client = InomClient(config_path=config)
+        self.assertEqual((client.login, client.pass_entry, client.endpoint, client.cache_path),
+                         ('9111111111', 'entry', 'https://example.invalid/', self.cache))
+
+    def test_redacts_overlapping_secrets_and_json_in_strings(self):
+        self.assertEqual(redact('abcdef abc', ['abc', 'abcdef']), '[REDACTED] [REDACTED]')
+        self.assertEqual(redact('{"token": "abc", "password": "xyz"}'),
+                         '{"token": "[REDACTED]", "password": "[REDACTED]"}')
+        self.assertEqual(redact('{"token": "a\'b", "ok": 1}'),
+                         '{"token": "[REDACTED]", "ok": 1}')
+        self.assertEqual(redact('{"token": "abc\\"def", "ok": 1}'),
+                         '{"token": "[REDACTED]", "ok": 1}')
+        self.assertEqual(redact("token='a\"b'"), "token='[REDACTED]'")
+        self.assertEqual(redact('{"access_token": "abc"}'), '{"access_token": "[REDACTED]"}')
 
     def test_refresh_updates_cache_timestamp(self):
         self.client.password = 'pw'

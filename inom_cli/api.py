@@ -9,10 +9,10 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib import error, request
+from urllib import error, parse, request
 
 ENDPOINT = "https://taskusers.ru/index.php?route=inom/controller"
-DEFAULT_CACHE = Path.home() / ".cache" / "inom" / "session.json"
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 _SECRET_KEY = re.compile(r"password|passwd|token|secret", re.I)
 
 
@@ -24,25 +24,75 @@ class AuthenticationError(InomError):
     """The server rejected authentication."""
 
 
+def _xdg_dir(env_var: str, fallback: Path) -> Path:
+    value = os.environ.get(env_var)
+    return Path(value) if value and os.path.isabs(value) else fallback
+
+
+def _default_cache_path() -> Path:
+    return _xdg_dir("XDG_CACHE_HOME", Path.home() / ".cache") / "inom" / "session.json"
+
+
+def _validate_endpoint(url: str) -> str:
+    url = url.strip()
+    try:
+        parts = parse.urlsplit(url)
+        valid = parts.scheme.lower() == "https" and bool(parts.netloc)
+    except ValueError:
+        valid = False
+    if not valid or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        raise InomError("Адрес API (endpoint) должен использовать https://")
+    return url
+
+
+class _NoRedirectHandler(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
+        raise InomError("API вернул перенаправление; автоматические редиректы отключены")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if fp is not None:
+            fp.close()
+        raise InomError("API вернул перенаправление; автоматические редиректы отключены")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _open_url(req, timeout):
+    return request.build_opener(_NoRedirectHandler).open(req, timeout=timeout)
+
+
+def _open_private_regular(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        file = os.fdopen(fd, encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        st = os.fstat(file.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise PermissionError("Unsafe file")
+    except BaseException:
+        file.close()
+        raise
+    return file
+
+
 def _read_config(config_path):
     """Only trust a private regular file owned by the current user."""
     if config_path is None:
         config_path = os.environ.get("INOM_CONFIG") or None
     if config_path is None:
-        base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-        path = Path(base) / "inom" / "config.json"
+        path = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config") / "inom" / "config.json"
     else:
         path = Path(config_path).expanduser()
 
     unsafe = ("Нужен обычный файл конфигурации текущего пользователя без "
               "символических ссылок, с правами chmod 600")
     try:
-        # Check the opened file itself so a concurrent rename cannot bypass validation.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as file:
-            st = os.fstat(file.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-                raise InomError(unsafe)
+        with _open_private_regular(path) as file:
             data = json.load(file)
     except FileNotFoundError:
         if config_path is None:
@@ -57,6 +107,8 @@ def _read_config(config_path):
     for key in ("login", "pass_entry", "endpoint", "cache_path"):
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             raise InomError(f"Поле {key} в файле конфигурации должно быть непустой строкой")
+        if key in data:
+            data[key] = data[key].strip()
     return data
 
 
@@ -70,11 +122,17 @@ def redact(value, secrets=()):
     if isinstance(value, tuple):
         return tuple(redact(item, secrets) for item in value)
     if isinstance(value, str):
-        for secret in secrets:
-            if isinstance(secret, str) and secret:
-                value = value.replace(secret, "[REDACTED]")
-        return re.sub(r'(?i)\b(password|passwd|token|secret)\b(\s*[=:]\s*)([^\s,;&]+)',
-                      r'\1\2[REDACTED]', value)
+        for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
+            value = value.replace(secret, "[REDACTED]")
+        value = re.sub(
+            r'''(?i)(["']?\b\w*(?:password|passwd|token|secret)\w*\b["']?\s*[=:]\s*)"(?:\\.|[^"\\])*"''',
+            r'\1"[REDACTED]"', value)
+        value = re.sub(
+            r"""(?i)(["']?\b\w*(?:password|passwd|token|secret)\w*\b["']?\s*[=:]\s*)'(?:\\.|[^'\\])*'""",
+            r"\1'[REDACTED]'", value)
+        return re.sub(
+            r'''(?i)(["']?\b\w*(?:password|passwd|token|secret)\w*\b["']?\s*[=:]\s*)([^\s,;&"'}\]]+)''',
+            r'\1[REDACTED]', value)
     return value
 
 
@@ -134,6 +192,8 @@ class InomClient:
         config = _read_config(config_path)
         if pass_entry is None:
             pass_entry = os.environ.get("INOM_PASS_ENTRY") or config.get("pass_entry")
+        if isinstance(pass_entry, str):
+            pass_entry = pass_entry.strip() or None
         if password is None:
             password = os.environ.get("INOM_PASSWORD") or None
         if login is None:
@@ -149,9 +209,9 @@ class InomClient:
         self.password = password
         self.pass_entry = pass_entry
         if cache_path is None:
-            cache_path = config.get("cache_path", DEFAULT_CACHE)
+            cache_path = config.get("cache_path", _default_cache_path())
         self.cache_path = Path(cache_path).expanduser()
-        self.endpoint = endpoint if endpoint is not None else config.get("endpoint", ENDPOINT)
+        self.endpoint = _validate_endpoint(endpoint if endpoint is not None else config.get("endpoint", ENDPOINT))
         self.timeout = timeout
         self._session = None
         self._secrets = set()
@@ -170,13 +230,7 @@ class InomClient:
 
     def _read_cache(self):
         try:
-            # Refuse symlinks and files readable by other users.
-            if self.cache_path.is_symlink():
-                return None
-            st = self.cache_path.stat()
-            if st.st_uid != os.getuid() or st.st_mode & 0o077:
-                return None
-            with self.cache_path.open(encoding="utf-8") as file:
+            with _open_private_regular(self.cache_path) as file:
                 data = json.load(file)
             if (isinstance(data, dict) and data.get("login") == self.login and
                     data.get("pass_entry") == self.pass_entry and
@@ -197,12 +251,17 @@ class InomClient:
         directory = self.cache_path.parent
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # A custom cache may live in a shared directory or directly under HOME.
-        if directory == DEFAULT_CACHE.parent:
+        if directory == _default_cache_path().parent:
             os.chmod(directory, 0o700)
         fd, path = tempfile.mkstemp(prefix=".session-", dir=directory)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
+            try:
+                os.fchmod(fd, 0o600)
+                file = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with file:
                 json.dump({**session, "login": self.login, "pass_entry": self.pass_entry,
                            "endpoint": self.endpoint}, file)
                 file.write("\n")
@@ -217,15 +276,19 @@ class InomClient:
         if self.password:
             self._secrets.add(self.password)
             return self.password
-        if not self.pass_entry:
+        entry = self.pass_entry.strip() if isinstance(self.pass_entry, str) else ""
+        if not entry or entry.endswith("/"):
             raise InomError("Укажите pass_entry в ~/.config/inom/config.json, "
                             "INOM_PASS_ENTRY или INOM_PASSWORD")
         try:
-            result = subprocess.run(["pass", "show", self.pass_entry], capture_output=True,
-                                    text=True, check=True, timeout=self.timeout)
+            result = subprocess.run(["pass", "show", "--", entry], capture_output=True,
+                                    text=True, check=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             raise InomError("Не удалось прочитать пароль из pass") from None
         lines = result.stdout.splitlines()
+        if (len(lines) >= 2 and lines[0].strip() == entry.strip("/") and
+                any(marker in line for line in lines[1:] for marker in ("├──", "└──", "|--", "\\--"))):
+            raise InomError("Указанный путь в pass является каталогом, а не записью")
         if not lines or not lines[0]:
             raise InomError("Запись pass не содержит пароль")
         self._secrets.add(lines[0])
@@ -236,9 +299,13 @@ class InomClient:
         req = request.Request(self.endpoint, data=payload, method="POST",
                               headers={"Content-Type": "application/json"})
         try:
-            with request.urlopen(req, timeout=self.timeout) as response:
-                return parse_json(response.read())
+            with _open_url(req, self.timeout) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise InomError("Ответ API превышает допустимый размер")
+                return parse_json(raw)
         except error.HTTPError as exc:
+            exc.close()
             if exc.code in (401, 403):
                 raise AuthenticationError("Ошибка авторизации API") from None
             raise InomError(f"Ошибка API: HTTP {exc.code}") from None
