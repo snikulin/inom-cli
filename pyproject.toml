@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inom-cli"
+version = "0.1.0"
+description = "Command-line client for the INOM PWA API"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+inom = "inom_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["inom_cli*"]

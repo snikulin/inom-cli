@@ -1,0 +1,347 @@
+"""Offline behavioral tests for INOM's command line and API client."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+
+from inom_cli.cli import execute, main, parser
+
+from inom_cli.api import AuthenticationError, InomClient, InomError, parse_json, redact
+
+from inom_cli.plates import normalize_plate, parse_plate
+
+
+class PlateTests(unittest.TestCase):
+    def test_normalizes_case_spacing_and_latin_lookalikes(self):
+        self.assertEqual(normalize_plate(' a 123 bc-77 '), 'А123ВС77')
+        self.assertEqual(normalize_plate('а123бв77'), 'А123БВ77')
+
+    def test_parses_standard_plate_and_preserves_digits(self):
+        self.assertEqual(parse_plate('А001ВС77'), {
+            'seriaFirst': 'А', 'transport_number': '001',
+            'seriaSecond': 'ВС', 'region': '77',
+        })
+        self.assertEqual(parse_plate('А001ВС777')['region'], '777')
+        self.assertEqual(parse_plate('А123ВС77'), {
+            'seriaFirst': 'А', 'transport_number': '123',
+            'seriaSecond': 'ВС', 'region': '77',
+        })
+        self.assertEqual(parse_plate('A 001 BC 777'), {
+            'seriaFirst': 'А', 'transport_number': '001',
+            'seriaSecond': 'ВС', 'region': '777',
+        })
+
+    def test_other_formats_do_not_get_misparsed(self):
+        for plate in ('А123ВС7', 'А123ВС7777', 'А12ВС77', '1234АВ77',
+                      'А123БВ77', 'А123ВС77!', 'А123ВС77 extra', '', None):
+            with self.subTest(plate=plate):
+                self.assertIsNone(parse_plate(plate))
+
+
+class ClientTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        env = patch.dict(os.environ, {'HOME': str(self.home)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.cache = self.home / 'cache' / 'session.json'
+        self.client = InomClient('9123456789', pass_entry='inom/account', cache_path=self.cache)
+
+    def write_config(self, path, **settings):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(settings), encoding='utf-8')
+        path.chmod(0o600)
+        return path
+
+    def test_config_paths_and_cli_override(self):
+        self.write_config(self.home / '.config/inom/config.json', pass_entry='example/+79001234567')
+        self.assertEqual(InomClient().login, '9001234567')
+        os.environ['XDG_CONFIG_HOME'] = str(self.home / 'xdg')
+        self.write_config(self.home / 'xdg/inom/config.json', login='9111111111')
+        self.assertEqual(InomClient().login, '9111111111')
+        os.environ['INOM_CONFIG'] = str(self.write_config(self.home / 'env.json', login='9222222222'))
+        self.assertEqual(InomClient().login, '9222222222')
+        config = self.write_config(self.home / 'cli.json', login='9333333333', cache_path=str(self.cache))
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch('inom_cli.api.subprocess.run') as run, \
+                patch.object(InomClient, '_post') as post:
+            self.assertEqual(main(['--config', str(config), 'auth', 'status', '--json']), 0)
+            self.assertEqual(json.loads(out.getvalue())['login'], '9333333333')
+            run.assert_not_called()
+            post.assert_not_called()
+
+    def test_explicit_parameters_override_environment_then_config(self):
+        config = self.write_config(self.home / 'config.json', login='9001234567', pass_entry='file/account',
+                                   endpoint='https://example.invalid/api', cache_path=str(self.cache))
+        client = InomClient(config_path=config)
+        self.assertEqual((client.login, client.pass_entry), ('9001234567', 'file/account'))
+        self.assertEqual((client.endpoint, client.cache_path), ('https://example.invalid/api', self.cache))
+        os.environ.update(INOM_LOGIN='9111111111', INOM_PASS_ENTRY='env/account')
+        client = InomClient(config_path=config)
+        self.assertEqual((client.login, client.pass_entry), ('9111111111', 'env/account'))
+        client = InomClient('9222222222', pass_entry='explicit/account', config_path=config)
+        self.assertEqual((client.login, client.pass_entry), ('9222222222', 'explicit/account'))
+
+    def test_config_rejects_insecure_mode_symlink_and_other_owner(self):
+        config = self.write_config(self.home / 'config.json', login='9001234567')
+        config.chmod(0o644)
+        with self.assertRaisesRegex(InomError, 'chmod 600'):
+            InomClient(config_path=config)
+        config.chmod(0o600)
+        link = self.home / 'link.json'
+        link.symlink_to(config)
+        with self.assertRaisesRegex(InomError, 'chmod 600'):
+            InomClient(config_path=link)
+        with patch('inom_cli.api.os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(InomError, 'chmod 600'):
+                InomClient(config_path=config)
+
+    def test_explicit_missing_or_invalid_config_does_not_fall_back_to_env(self):
+        os.environ['INOM_LOGIN'] = '9001234567'
+        config = self.home / 'custom.json'
+        with self.assertRaises(InomError):
+            InomClient(config_path=config)
+        self.write_config(config)
+        for contents in ('{', '[]', '{"login": 123}'):
+            with self.subTest(contents=contents):
+                config.write_text(contents, encoding='utf-8')
+                with self.assertRaises(InomError):
+                    InomClient(config_path=config)
+
+    def test_unconfigured_login_and_missing_password_fail_before_network(self):
+        with patch('inom_cli.api.subprocess.run') as run, patch.object(InomClient, '_post') as post:
+            for entry in (None, 'example/123'):
+                with self.subTest(entry=entry), self.assertRaisesRegex(InomError, 'INOM_LOGIN'):
+                    InomClient(pass_entry=entry)
+            client = InomClient('9001234567', cache_path=self.cache)
+            with self.assertRaisesRegex(InomError, 'INOM_PASSWORD'):
+                client.authenticate()
+            run.assert_not_called()
+            post.assert_not_called()
+
+    def test_environment_password_skips_pass_and_is_not_cached_or_printed(self):
+        os.environ['INOM_PASSWORD'] = 'env-password'
+        client = InomClient('9001234567', pass_entry='example/account', cache_path=self.cache)
+        with patch('inom_cli.api.subprocess.run') as run, patch.object(client, '_post', side_effect=[
+            {'success': True, 'token': 'secret-token', 'account_id': 10001},
+            {'data': 'echo env-password'},
+        ]) as post:
+            result = client.request('Example')
+            self.assertEqual(post.call_args_list[0].args[0]['password'], 'env-password')
+            run.assert_not_called()
+        self.assertNotIn('env-password', self.cache.read_text())
+        self.assertNotIn('env-password', json.dumps(result))
+        self.assertEqual(InomClient('9001234567', password='explicit')._password(), 'explicit')
+
+    def test_authentication_uses_pass_first_line_and_private_cache(self):
+        with patch('inom_cli.api.subprocess.run') as run, patch.object(self.client, '_post', return_value={'success': True, 'token': 'secret-token', 'account_id': 123}) as post:
+            run.return_value.stdout = 'password-value\nother: metadata\n'
+            self.assertEqual(self.client.authenticate()['token'], 'secret-token')
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ['pass', 'show', 'inom/account'])
+            post.assert_called_once_with({'action': 'GetTokenNew', 'login': '9123456789', 'password': 'password-value'})
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.cache.parent.stat().st_mode & 0o777, 0o700)
+        other = InomClient('9123456789', pass_entry='inom/account', cache_path=self.cache)
+        with patch.object(other, '_post') as post, patch('inom_cli.api.subprocess.run') as run:
+            self.assertEqual(other.authenticate()['token'], 'secret-token')
+            post.assert_not_called()
+            run.assert_not_called()
+
+    def test_cache_rejects_mismatched_identity_insecure_mode_and_symlink(self):
+        self.client._write_cache({'token': 'cached-token', 'account_id': 123})
+        self.assertFalse(InomClient('9123456788', pass_entry='inom/account', cache_path=self.cache).status()['cached'])
+        self.assertFalse(InomClient('9123456789', pass_entry='other', cache_path=self.cache).status()['cached'])
+        os.chmod(self.cache, 0o644)
+        self.assertFalse(self.client.status()['cached'])
+        os.chmod(self.cache, 0o600)
+        link = self.cache.parent / 'link.json'
+        link.symlink_to(self.cache)
+        self.assertFalse(InomClient('9123456789', pass_entry='inom/account', cache_path=link).status()['cached'])
+
+    def test_rejected_token_is_refreshed_once_and_request_replayed(self):
+        self.client._write_cache({'token': 'old-token', 'account_id': 123})
+        self.client.password = 'password-value'
+        with patch.object(self.client, '_post', side_effect=[
+            {'error': 'token expired'}, {'success': True, 'token': 'new-token', 'account_id': 123}, {'success': True, 'data': [1]},
+        ]) as post:
+            self.assertEqual(self.client.request('Example', plate='A123BC77'), {'success': True, 'data': [1]})
+        self.assertEqual(post.call_args_list[0].args[0], {'action': 'Example', 'token': 'old-token', 'plate': 'A123BC77', 'account_id': 123})
+        self.assertEqual(post.call_args_list[2].args[0], {'action': 'Example', 'token': 'new-token', 'plate': 'A123BC77', 'account_id': 123})
+        self.assertEqual(json.loads(self.cache.read_text())['token'], 'new-token')
+
+    def test_second_auth_failure_does_not_retry_forever(self):
+        self.client._write_cache({'token': 'old-token', 'account_id': 123})
+        self.client.password = 'password-value'
+        with patch.object(self.client, '_post', side_effect=[AuthenticationError('expired'), {'success': True, 'token': 'new', 'account_id': 123}, AuthenticationError('expired')]) as post:
+            with self.assertRaises(AuthenticationError):
+                self.client.request('Example')
+        self.assertEqual(post.call_count, 3)
+
+    def test_network_post_encodes_fields_and_parses_notice(self):
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'Notice: test\n{"success":true}'
+        with patch('inom_cli.api.request.urlopen', return_value=response) as urlopen:
+            self.assertEqual(self.client._post({'method': 'Example', 'q': 'a b'}), {'success': True})
+        req = urlopen.call_args.args[0]
+        self.assertEqual(req.get_method(), 'POST')
+        self.assertEqual(json.loads(req.data.decode()), {'info': {'method': 'Example', 'q': 'a b'}})
+
+    def test_refresh_updates_cache_timestamp(self):
+        self.client.password = 'pw'
+        self.client._write_cache({'token': 'old', 'updated_at': '2000-01-01T00:00:00Z'})
+        with patch.object(self.client, '_post', return_value={'success': True, 'token': 'new', 'account_id': 123}):
+            self.client.authenticate(force=True)
+        cached = json.loads(self.cache.read_text())
+        self.assertEqual(cached['token'], 'new')
+        self.assertIn('updated_at', cached)
+        self.assertNotEqual(cached['updated_at'], '2000-01-01T00:00:00Z')
+
+    def test_request_redacts_known_token_in_arbitrary_response_strings(self):
+        self.client._write_cache({'token': 'very-secret-token', 'account_id': 123})
+        with patch.object(self.client, '_post', return_value={'data': ['prefix very-secret-token suffix']}):
+            result = self.client.request('Example')
+        self.assertNotIn('very-secret-token', json.dumps(result))
+        self.assertIn('prefix', result['data'][0])
+
+    def test_notice_json_and_redaction(self):
+        self.assertEqual(parse_json(b'<b>Notice</b>: warning\n{"data": [1, 2]}'), {'data': [1, 2]})
+        with self.assertRaises(InomError):
+            parse_json('notice without JSON')
+        result = redact({'token': 'sensitive', 'nested': [{'password': 'hidden', 'name': 'safe'}]})
+        self.assertNotIn('sensitive', str(result))
+        self.assertNotIn('hidden', str(result))
+        self.assertEqual(result['nested'][0]['name'], 'safe')
+        self.assertNotIn('secret-value', redact('token=secret-value'))
+        self.assertNotIn('secret-value', redact('password: secret-value'))
+
+
+class CLITests(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.client.session = {'token': 'secret', 'account_id': 123}
+
+    def run_cli(self, *args):
+        return execute(parser().parse_args(list(args)), self.client)
+
+    def test_auth_status_never_authenticates_and_refresh_forces_auth(self):
+        self.run_cli('auth', 'status')
+        self.client.authenticate.assert_not_called()
+        self.run_cli('auth', 'refresh')
+        self.client.authenticate.assert_called_once_with(force=True)
+
+    def test_json_flag_before_or_after_subcommand(self):
+        for args in (['--json', 'profile'], ['profile', '--json']):
+            with self.subTest(args=args), patch('inom_cli.cli.InomClient') as client, contextlib.redirect_stdout(io.StringIO()) as out:
+                client.return_value.request.return_value = {'hello': 'world'}
+                self.assertEqual(main(args), 0)
+                self.assertEqual(json.loads(out.getvalue()), {'hello': 'world'})
+
+    def test_create_dry_run_builds_pass_without_creating(self):
+        result = self.run_cli('passes', 'create', '--plate', 'А123ВС777', '--fio', 'Иван',
+                              '--start', '2026-12-01 10:00', '--hours', '2', '--multi', '--dry-run')
+        self.client.request.assert_not_called()
+        self.assertEqual(result['info']['action'], 'CreateTicketPass')
+        self.assertNotIn('secret', json.dumps(result))
+        data = result['info']['data']
+        self.assertEqual((data['seriaFirst'], data['transport_number'], data['seriaSecond'], data['region']), ('А', '123', 'ВС', '777'))
+        self.assertEqual((data['date_start'], data['date_end']), ('01.12.2026 10:00', '01.12.2026 12:00'))
+        self.assertEqual(data['fio'], 'Иван')
+        self.assertEqual(data['multi'], 1)
+
+    def test_create_dry_run_with_real_client_and_mocked_auth(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'HOME': directory}, clear=True):
+            client = InomClient('9123456789', password='pw', cache_path=Path(directory) / 'cache' / 'session.json')
+            args = parser().parse_args(['passes', 'create', '--plate', 'А123ВС77', '--dry-run'])
+            with patch.object(client, '_post', return_value={'success': True, 'token': 'secret', 'account_id': 123}) as post:
+                result = execute(args, client)
+            post.assert_called_once()
+            self.assertEqual(result['info']['account_id'], 123)
+
+    def test_delivery_resolves_catalog_and_creates_pass(self):
+        self.client.request.side_effect = [{'data': [{'id': 42, 'name': 'Озон'}]}, {'success': True}, {'data': []}]
+        result = self.run_cli('passes', 'create', '--delivery', 'ozon', '--comment', 'door', '--start', '2026-12-01', '--hours', '3')
+        calls = self.client.request.call_args_list
+        self.assertEqual(calls[0], call('getDeliveryTypes'))
+        self.assertEqual(calls[1].args, ('CreateTicketPass',))
+        self.assertEqual(calls[1].kwargs['data']['delivery'], 42)
+        self.assertEqual(calls[1].kwargs['data']['comment'], 'door')
+        self.assertEqual(result['created'], {'success': True})
+
+    def test_nonstandard_plate_is_kept_as_free_text(self):
+        result = self.run_cli('passes', 'create', '--plate', '1234 AA 77', '--dry-run')
+        data = result['info']['data']
+        self.assertEqual(data['car_number_other'], '1234 AA 77')
+        self.assertEqual(data['transport_number'], '')
+
+    def test_repeat_overrides_fields_and_dry_run_never_writes(self):
+        self.client.request.return_value = {'data': {'comment': 'old', 'fio': 'Guest'}}
+        result = self.run_cli('passes', 'repeat', '123', '--comment', 'new', '--plate', 'А123ВС77', '--dry-run')
+        self.client.request.assert_called_once_with('viewRepeatUpdateTicket', ticket_id='123')
+        data = result['info']['data']
+        self.assertEqual((data['fio'], data['comment'], data['region']), ('Guest', 'new', '77'))
+        self.assertRegex(data['date_start'], r'^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$')
+        self.assertRegex(data['date_end'], r'^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$')
+
+    def test_visitor_validation_precedes_create(self):
+        self.client.request.side_effect = [{'success': True}, {'success': True}]
+        self.run_cli('visitors', 'add', '--data', '{"name":"Guest"}')
+        self.assertEqual(self.client.request.call_args_list, [
+            call('postVisitorsCheckData', data={'name': 'Guest'}),
+            call('postVisitorsCreate', data={'name': 'Guest'}),
+        ])
+
+    def test_repeat_supports_nested_ticket_and_visitor(self):
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{
+                'Ticket': {'id': 99001, 'lc_id': 10001, 'ticket_type': 1},
+                'Visitor': {
+                    'date_start': '12.12.2026', 'date_end': '13.12.2026',
+                    'type': 0, 'brand': 0, 'car_number': 'М456ОР777', 'comment': 'orig',
+                    'arrNumber': {'1': 'М', '2': '456', '3': 'ОР', '4': '777'}, 'multi': 0,
+                },
+            }],
+        }
+        result = self.run_cli('passes', 'repeat', '99001', '--hours', '4', '--dry-run')
+        data = result['info']['data']
+        self.assertEqual((data['seriaFirst'], data['transport_number'], data['seriaSecond'], data['region']),
+                         ('М', '456', 'ОР', '777'))
+        self.assertEqual(data['lc_id'], 10001)
+        self.assertEqual(data['comment'], 'orig')
+
+    def test_bills_and_meetings_forward_one_read_request(self):
+        for args, expected in (
+            (['bills', 'list'], call('Bills')),
+            (['bills', 'detail', '99001'], call('GetBillDetail', bill_id='99001')),
+            (['bills', 'payments'], call('GetPayments1')),
+            (['meetings', 'list'], call('GetMeetingsNew')),
+        ):
+            with self.subTest(args=args):
+                self.client.request.reset_mock()
+                self.assertIs(self.run_cli(*args), self.client.request.return_value)
+                self.assertEqual(self.client.request.call_args_list, [expected])
+
+    def test_news_list_handles_nested_getdata_dict_and_unescapes_html(self):
+        self.client.request.return_value = {
+            'news': {'success': True, 'data': [{'Id': 1, 'Header': '&#1058;&#1077;&#1089;&#1090;', 'Text': 'A &amp; B'}]}
+        }
+        result = self.run_cli('news', 'list', '--limit', '1')
+        self.assertEqual(result[0]['Header'], 'Тест')
+        self.assertEqual(result[0]['Text'], 'A & B')
+
+    def test_list_page_is_forwarded_and_invalid_page_rejected(self):
+        self.run_cli('passes', 'list', '--page', '2')
+        self.client.request.assert_called_once_with('TicketsAllNew', page=2, type=1, boolListType=False)
+        with self.assertRaises(ValueError):
+            self.run_cli('passes', 'list', '--page', '0')
+
+
+if __name__ == '__main__':
+    unittest.main()
