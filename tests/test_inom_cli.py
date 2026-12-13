@@ -14,7 +14,7 @@ from urllib import error, request
 from inom_cli.cli import execute, main, parser
 
 from inom_cli.api import (AuthenticationError, InomClient, InomError, MAX_RESPONSE_BYTES,
-                          _default_cache_path, _NoRedirectHandler, parse_json, redact)
+                          _auth_error, _failed, _default_cache_path, _NoRedirectHandler, parse_json, redact)
 
 from inom_cli.plates import normalize_plate, parse_plate
 
@@ -179,6 +179,49 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(post.call_args_list[0].args[0], {'action': 'Example', 'token': 'old-token', 'plate': 'A123BC77', 'account_id': 123})
         self.assertEqual(post.call_args_list[2].args[0], {'action': 'Example', 'token': 'new-token', 'plate': 'A123BC77', 'account_id': 123})
         self.assertEqual(json.loads(self.cache.read_text())['token'], 'new-token')
+        self.assertEqual(post.call_count, 3)
+
+    def test_fresh_token_rejection_does_not_replay_action(self):
+        for rejection in (AuthenticationError('HTTP 403'), {'error': 'token expired'}):
+            with self.subTest(rejection=rejection):
+                client = InomClient('9123456789', password='pw', cache_path=self.cache)
+                self.cache.unlink(missing_ok=True)
+                with patch.object(client, '_post', side_effect=[
+                    {'success': True, 'token': 'fresh', 'account_id': 123}, rejection,
+                ]) as post:
+                    with self.assertRaises(AuthenticationError):
+                        client.request('Example')
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual([c.args[0]['action'] for c in post.call_args_list],
+                                 ['GetTokenNew', 'Example'])
+
+    def test_auth_error_requires_error_context_for_keywords(self):
+        self.assertFalse(_auth_error(None))
+        self.assertFalse(_auth_error([]))
+        self.assertFalse(_auth_error({'success': True, 'error': 'token expired'}))
+        self.assertFalse(_auth_error({'status': 'inf', 'message': 'token'}))
+        self.assertFalse(_auth_error({'status': 200, 'message': 'Токен выдан'}))
+        self.assertTrue(_auth_error({'error': 'token expired'}))
+        self.assertTrue(_auth_error({'errors': ['token expired']}))
+        self.assertTrue(_auth_error({'success': False, 'message': 'Ошибка авторизации'}))
+        self.assertTrue(_auth_error({'status': 500, 'message': 'Ошибка авторизации'}))
+        self.assertTrue(_auth_error({'code': 'invalid_token'}))
+
+    def test_errors_list_is_failure_and_detail_is_redacted(self):
+        self.assertTrue(_failed({'errors': ['bad']}))
+        self.client._write_cache({'token': 'secret-value', 'account_id': 123})
+        with patch.object(self.client, '_post', return_value={'errors': ['bad secret-value']}):
+            with self.assertRaises(InomError) as raised:
+                self.client.request('Example')
+        self.assertIn('bad [REDACTED]', str(raised.exception))
+        self.assertNotIn('secret-value', str(raised.exception))
+
+    def test_login_normalizes_phone_prefix_and_uses_only_last_pass_segment(self):
+        for login in ('+79001234567', '8 (900) 123-45-67'):
+            with self.subTest(login=login):
+                self.assertEqual(InomClient(login).login, '9001234567')
+        with self.assertRaises(InomError):
+            InomClient(pass_entry='inom/v2/123456789')
 
     def test_second_auth_failure_does_not_retry_forever(self):
         self.client._write_cache({'token': 'old-token', 'account_id': 123})
@@ -317,6 +360,10 @@ class ClientTests(unittest.TestCase):
 
     def test_notice_json_and_redaction(self):
         self.assertEqual(parse_json(b'<b>Notice</b>: warning\n{"data": [1, 2]}'), {'data': [1, 2]})
+        self.assertEqual(parse_json('Notice: test\n{"success":true}'), {'success': True})
+        self.assertEqual(parse_json('<b>Notice</b>: warning<br />{"data": [1, 2]}'), {'data': [1, 2]})
+        with self.assertRaises(InomError):
+            parse_json('Notice: Undefined offset in /app.php on line 10 [0]')
         with self.assertRaises(InomError):
             parse_json('notice without JSON')
         result = redact({'token': 'sensitive', 'nested': [{'password': 'hidden', 'name': 'safe'}]})

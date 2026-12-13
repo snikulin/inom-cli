@@ -148,11 +148,14 @@ def parse_json(body):
         pass
     # PHP warnings/notices may be HTML or plain text before the JSON body.
     for match in re.finditer(r'[\[{]', body):
+        prefix = body[:match.start()].rstrip(" \t")
+        if prefix and not prefix.endswith(("\n", "\r", ">")):
+            continue
         try:
             value, end = decoder.raw_decode(body, match.start())
         except ValueError:
             continue
-        if not body[end:].strip():
+        if isinstance(value, (dict, list)) and not body[end:].strip():
             return value
     raise InomError("Сервер вернул некорректный JSON")
 
@@ -174,16 +177,29 @@ def _auth_error(data):
         return False
     status = str(data.get("status", "")).lower()
     code = str(data.get("code", "")).lower()
-    message = str(data.get("error", "")) + " " + str(data.get("message", ""))
+    message = " ".join(str(data.get(k) or "") for k in ("error", "errors", "message"))
+    numeric_error = status.isascii() and status.isdigit() and int(status) >= 400
+    indicates_error = (data.get("success") is False or bool(data.get("error")) or
+                       bool(data.get("errors")) or status in ("error", "failed", "failure") or
+                       numeric_error)
     return (status in ("401", "403", "unauthorized", "unauthenticated") or
             code in ("401", "403", "unauthorized", "invalid_token", "token_expired") or
-            bool(re.search(r'token|токен|авторизац|authentication|unauthori[sz]ed', message, re.I)))
+            (indicates_error and bool(re.search(r'token|токен|авторизац|authentication|unauthori[sz]ed', message, re.I))))
 
 
 def _failed(data):
     return (isinstance(data, dict) and
-            (data.get("success") is False or bool(data.get("error")) or
+            (data.get("success") is False or bool(data.get("error")) or bool(data.get("errors")) or
              str(data.get("status", "")).lower() in ("error", "failed", "failure")))
+
+
+def _normalize_login(value: str) -> str | None:
+    digits = re.sub(r"\D", "", value)
+    if len(digits) == 10:
+        return digits
+    if len(digits) == 11 and digits[0] in "78":
+        return digits[1:]
+    return None
 
 
 class InomClient:
@@ -199,10 +215,10 @@ class InomClient:
         if login is None:
             login = os.environ.get("INOM_LOGIN") or config.get("login")
         if login is None:
-            digits = re.sub(r"\D", "", pass_entry or "")[-10:]
+            digits = _normalize_login((pass_entry or "").rsplit("/", 1)[-1])
         else:
-            digits = re.sub(r"\D", "", str(login))
-        if len(digits) != 10:
+            digits = _normalize_login(str(login))
+        if digits is None:
             raise InomError("Укажите логин из 10 цифр через --login, INOM_LOGIN "
                             "или поле login в ~/.config/inom/config.json")
         self.login = digits
@@ -313,11 +329,14 @@ class InomClient:
             raise InomError("Не удалось связаться с API") from None
 
     def authenticate(self, *, force=False):
+        return self._authenticate_with_source(force=force)[0]
+
+    def _authenticate_with_source(self, *, force=False) -> tuple[dict, bool]:
         if not force:
             session = self.session
             if session:
                 self._secrets.add(session["token"])
-                return session
+                return session, True
         data = self._post({"action": "GetTokenNew", "login": self.login,
                            "password": self._password()})
         token = _get_token(data)
@@ -329,12 +348,12 @@ class InomClient:
         self._secrets.add(token)
         self._write_cache(session)
         self._session = session
-        return session
+        return session, False
 
     def request(self, action, **params):
         """Call a controller action, refreshing a rejected session at most once."""
         for attempt in range(2):
-            session = self.authenticate(force=bool(attempt))
+            session, from_cache = self._authenticate_with_source(force=bool(attempt))
             fields = dict(params)
             fields.update(action=action, token=session["token"])
             if session.get("account_id") is not None:
@@ -342,11 +361,11 @@ class InomClient:
             try:
                 result = self._post(fields)
             except AuthenticationError:
-                if attempt == 0:
+                if attempt == 0 and from_cache:
                     continue
                 raise
             if _auth_error(result):
-                if attempt == 0:
+                if attempt == 0 and from_cache:
                     continue
                 raise AuthenticationError("Ошибка авторизации API")
             if _failed(result):
