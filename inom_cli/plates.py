@@ -25,6 +25,11 @@ def normalize_plate(value: str) -> str:
     return re.sub(r"[\s-]+", "", value.upper().translate(_LATIN_TO_CYRILLIC))
 
 
+def normalize_other_plate(value: str) -> str:
+    """Remove separators without changing the alphabet of a foreign plate."""
+    return re.sub(r"[\s-]+", "", value.strip().upper())
+
+
 def parse_plate(value: str) -> dict[str, str] | None:
     """Return API fields for a standard Russian car plate, or None otherwise.
 

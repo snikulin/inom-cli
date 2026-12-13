@@ -1,25 +1,33 @@
 """Offline behavioral tests for INOM's command line and API client."""
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib import error, request
+from zoneinfo import ZoneInfoNotFoundError
 
-from inom_cli.cli import execute, main, parser
+from inom_cli import __version__
+from inom_cli.cli import dates, entries, execute, has_ticket_id, main, parser, resolve_catalog
 
 from inom_cli.api import (AuthenticationError, InomClient, InomError, MAX_RESPONSE_BYTES,
                           _auth_error, _failed, _default_cache_path, _NoRedirectHandler, parse_json, redact)
 
-from inom_cli.plates import normalize_plate, parse_plate
+from inom_cli.plates import normalize_other_plate, normalize_plate, parse_plate
 
 
 class PlateTests(unittest.TestCase):
+    def test_normalizes_foreign_plate_without_transliteration(self):
+        self.assertEqual(normalize_other_plate(' de - 123- ab '), 'DE123AB')
+
     def test_normalizes_case_spacing_and_latin_lookalikes(self):
         self.assertEqual(normalize_plate(' a 123 bc-77 '), 'А123ВС77')
         self.assertEqual(normalize_plate('а123бв77'), 'А123БВ77')
@@ -374,6 +382,54 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn('secret-value', redact('password: secret-value'))
 
 
+class DateTests(unittest.TestCase):
+    def test_invalid_durations(self):
+        for hours in (float('inf'), float('-inf'), float('nan'), 0, -1):
+            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, '--hours'):
+                dates(hours=hours)
+        with self.assertRaisesRegex(ValueError, 'Слишком большое значение --hours'):
+            dates(hours=1e20)
+        with self.assertRaisesRegex(ValueError, 'Конец пропуска должен быть позже начала'):
+            dates(hours=0.001)
+
+    def test_explicit_dates_are_trimmed_but_must_not_be_empty(self):
+        for name in ('start', 'end'):
+            for value in ('', '  '):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    dates(**{name: value})
+        self.assertEqual(dates(' 2026-12-01 10:00 ', ' 01.12.2026 10:01 '),
+                         ('01.12.2026 10:00', '01.12.2026 10:01'))
+        self.assertEqual(dates('2026-12-01 10:00'), ('01.12.2026 10:00', '02.12.2026 10:00'))
+
+    def test_moscow_without_timezone_database(self):
+        spec = importlib.util.find_spec('inom_cli.cli')
+        module = importlib.util.module_from_spec(spec)
+        with patch('zoneinfo.ZoneInfo', side_effect=ZoneInfoNotFoundError('Europe/Moscow')):
+            spec.loader.exec_module(module)
+        date = module.parse_date('2026-12-01')
+        self.assertEqual(date.utcoffset(), timedelta(hours=3))
+        self.assertEqual(date.tzname(), 'MSK')
+
+
+class CatalogTests(unittest.TestCase):
+    def test_short_names_only_match_exactly(self):
+        for name, query in (('До', 'Доставка'), ('MG', 'AMG'), ('Я', 'Яндекс')):
+            with self.subTest(name=name):
+                catalog = [{'id': 42, 'name': name}]
+                self.assertIsNone(resolve_catalog(catalog, query))
+                self.assertEqual(resolve_catalog(catalog, name), 42)
+                self.assertIsNone(resolve_catalog([{'id': 1, 'name': query}], name))
+        self.assertEqual(resolve_catalog([{'id': 7, 'name': 'Озон доставка'}], 'Озон'), 7)
+
+    def test_wrappers_with_names_are_not_records(self):
+        records = [{'id': 42, 'name': 'Озон'}]
+        for key in ('data', 'items', 'result'):
+            with self.subTest(key=key):
+                wrapper = {'id': 7, 'name': 'Сервисы', key: records}
+                self.assertEqual(list(entries(wrapper)), records)
+                self.assertEqual(resolve_catalog(wrapper, 'Озон'), 42)
+
+
 class CLITests(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
@@ -394,6 +450,80 @@ class CLITests(unittest.TestCase):
                 client.return_value.request.return_value = {'hello': 'world'}
                 self.assertEqual(main(args), 0)
                 self.assertEqual(json.loads(out.getvalue()), {'hello': 'world'})
+
+    def test_global_flags_at_each_level(self):
+        flags = ['--json', '--config', 'config.json', '--login', '9001234567', '--pass-entry', 'example']
+        for args in (flags + ['passes', 'list'], ['passes'] + flags + ['list'], ['passes', 'list'] + flags):
+            with self.subTest(args=args), patch('inom_cli.cli.InomClient') as client, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                client.return_value.request.return_value = {'data': []}
+                self.assertEqual(main(args), 0)
+                client.assert_called_once_with(config_path='config.json', login='9001234567', pass_entry='example')
+                self.assertEqual(json.loads(out.getvalue()), {'data': []})
+
+    def test_json_as_literal_comment_is_independent_of_json_output(self):
+        for command in (['create', '--type', 'car'], ['repeat', '123']):
+            for flags in ([], ['--json']):
+                with self.subTest(command=command, flags=flags), \
+                        patch('inom_cli.cli.InomClient', return_value=self.client), \
+                        patch('inom_cli.cli.display') as display:
+                    self.client.request.return_value = {'data': {'comment': 'previous'}}
+                    self.assertEqual(main(['passes', *command, '--comment', '--json', '--dry-run', *flags]), 0)
+                    result, as_json = display.call_args.args
+                    self.assertEqual(result['info']['data']['comment'], '--json')
+                    self.assertEqual(as_json, bool(flags))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_info:
+            parser().parse_args(['passes', 'show', '--', '--comment', '--json'])
+        self.assertEqual(exit_info.exception.code, 2)
+
+    def test_version_needs_no_client(self):
+        with patch('inom_cli.cli.InomClient') as client, contextlib.redirect_stdout(io.StringIO()) as out, \
+                self.assertRaises(SystemExit) as exit_info:
+            main(['--version'])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f'inom {__version__}')
+        client.assert_not_called()
+
+    def test_broken_pipe_is_silent(self):
+        with patch('inom_cli.cli.InomClient', return_value=self.client), \
+                patch('inom_cli.cli.display', side_effect=BrokenPipeError), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(['profile']), 0)
+        self.assertEqual(err.getvalue(), '')
+
+    def test_closed_pipe_at_stdout_flush_is_silent(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, 'wb') as output:
+            result = subprocess.run([sys.executable, '-m', 'inom_cli', '--version'],
+                                    stdout=output, stderr=subprocess.PIPE, cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+
+    def test_invalid_create_fails_before_authentication_and_catalogs(self):
+        self.client.session = None
+        cases = [[], ['--type', 'unknown'], ['--type', '11'], ['--type', '  '],
+                 ['--hours', '-5'], ['--start', ''], ['--end', ' ']]
+        cases.extend([flag, '  '] for flag in ('--plate', '--fio', '--delivery', '--brand', '--truck-class'))
+        for options in cases:
+            with self.subTest(options=options):
+                base = ['--delivery', 'ozon', '--brand', 'Ford'] if options else []
+                with self.assertRaises(ValueError):
+                    self.run_cli('passes', 'create', *base, *options)
+                self.client.authenticate.assert_not_called()
+                self.client.request.assert_not_called()
+
+    def test_invalid_repeat_and_empty_ids_fail_before_requests(self):
+        self.client.session = None
+        for args in (['passes', 'repeat', '123', '--hours', '-1'],
+                     ['passes', 'repeat', '123', '--plate', ' '],
+                     ['passes', 'repeat', '123', '--end', ''],
+                     ['passes', 'repeat', ''], ['passes', 'show', ' '], ['passes', 'cancel', ''],
+                     ['visitors', 'remove', '  '], ['bills', 'detail', '']):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    self.run_cli(*args)
+                self.client.authenticate.assert_not_called()
+                self.client.request.assert_not_called()
 
     def test_create_dry_run_builds_pass_without_creating(self):
         result = self.run_cli('passes', 'create', '--plate', 'А123ВС777', '--fio', 'Иван',
@@ -431,6 +561,73 @@ class CLITests(unittest.TestCase):
         data = result['info']['data']
         self.assertEqual(data['car_number_other'], '1234 AA 77')
         self.assertEqual(data['transport_number'], '')
+
+    def test_foreign_plate_and_trimmed_uppercase_type(self):
+        result = self.run_cli('passes', 'create', '--type', ' CAR ', '--plate', ' DE-123-AB ',
+                              '--fio', ' Guest ', '--dry-run')
+        data = result['info']['data']
+        self.assertEqual((data['type'], data['fio']), ('0', 'Guest'))
+        self.assertEqual((data['car_number'], data['car_number_other']), ('DE123AB', 'DE-123-AB'))
+
+    def test_non_ascii_digits_are_text_for_brand_and_truck_class(self):
+        self.client.request.return_value = []
+        result = self.run_cli('passes', 'create', '--type', 'truck', '--brand', '²',
+                              '--truck-class', '²', '--dry-run')
+        self.client.request.assert_called_once_with('getBrand2', transport_type=0, bool=False)
+        data = result['info']['data']
+        self.assertEqual((data['brand'], data['comment'], data['type_truck']), (0, '²', '²'))
+
+    def test_explicit_truck_class_then_special_then_cargo(self):
+        for options, expected in ((['--type', 'special', '--cargo', '--truck-class', ' 125 '], 125),
+                                  (['--type', 'special', '--cargo'], 120),
+                                  (['--type', 'car', '--cargo'], 118),
+                                  (['--type', 'truck'], 118)):
+            with self.subTest(options=options):
+                result = self.run_cli('passes', 'create', *options, '--brand', ' 7 ', '--dry-run')
+                data = result['info']['data']
+                self.assertEqual((data['type_truck'], data['brand']), (expected, 7))
+        self.client.request.assert_not_called()
+
+    def test_nested_ticket_id_skips_lookup_but_invalid_ids_do_not(self):
+        for key in ('ticket_id', 'ticket_number', 'number', 'id'):
+            with self.subTest(key=key):
+                self.assertTrue(has_ticket_id({'data': [{key: 55}]}))
+                for value in (None, '', ' ', 0, '0', False, True, [], {}):
+                    self.assertFalse(has_ticket_id({'data': [{key: value}]}))
+        response = {'data': [{'id': 55}]}
+        self.client.request.return_value = response
+        self.assertEqual(self.run_cli('passes', 'create', '--fio', 'Guest'), {'created': response})
+        self.assertEqual(self.client.request.call_count, 1)
+        self.client.request.side_effect = [{'data': [{'id': '0'}]}, {'data': []}]
+        result = self.run_cli('passes', 'create', '--fio', 'Guest')
+        self.assertEqual(result['recent_passes'], {'data': []})
+        self.client.request.assert_called_with('TicketsAllNew', page=1, type=1, boolListType=False)
+
+    def test_post_create_only_recovers_from_api_and_io_errors(self):
+        for failure in (InomError(), OSError()):
+            with self.subTest(failure=failure):
+                self.client.request.side_effect = [{'success': True}, failure]
+                result = self.run_cli('passes', 'create', '--fio', 'Guest')
+                self.assertIsNone(result['recent_passes'])
+                self.assertEqual(result['created'], {'success': True})
+        self.client.request.side_effect = [{'success': True}, TypeError()]
+        with self.assertRaises(TypeError):
+            self.run_cli('passes', 'create', '--fio', 'Guest')
+
+    def test_repeat_preserves_visitor_fields_and_defaults_null_ticket_fields(self):
+        self.client.request.return_value = {'data': [{
+            'Ticket': {'ticket_type': None, 'lc_id': None},
+            'Visitor': {'value': 'Courier', 'description': 'Guest', 'show_type_transport': 1},
+        }]}
+        result = self.run_cli('passes', 'repeat', '123', '--dry-run')
+        data = result['info']['data']
+        self.assertEqual((data['ticket_type'], data['lc_id']), ('1', 123))
+        self.assertEqual((data['value'], data['description']), ('Courier', 'Guest'))
+        self.assertIs(data['show_type_transport'], True)
+        for falsy in ('0', 'false', 'FALSE'):
+            with self.subTest(falsy=falsy):
+                self.client.request.return_value = {'data': [{'Visitor': {'show_type_transport': falsy}}]}
+                self.assertIs(self.run_cli('passes', 'repeat', '123', '--dry-run')['info']['data']['show_type_transport'], False)
 
     def test_repeat_overrides_fields_and_dry_run_never_writes(self):
         self.client.request.return_value = {'data': {'comment': 'old', 'fio': 'Guest'}}

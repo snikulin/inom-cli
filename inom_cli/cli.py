@@ -2,15 +2,21 @@
 import argparse
 import html
 import json
+import math
 import re
 import sys
-from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import __version__
 from .api import InomClient, InomError
-from .plates import parse_plate, normalize_plate
+from .plates import normalize_other_plate, parse_plate
 
-MOSCOW = ZoneInfo('Europe/Moscow')
+try:
+    MOSCOW = ZoneInfo('Europe/Moscow')
+except (ZoneInfoNotFoundError, KeyError):
+    MOSCOW = timezone(timedelta(hours=3), 'MSK')
+
 TYPES = {'car': 0, 'truck': 1, 'pedestrian': 2, 'taxi': 3, 'foreign': 4,
          'special': 5, 'moto': 6, 'diplo': 7, 'other': 8, 'delivery': 9, 'moped': 10}
 ALIASES = [
@@ -22,15 +28,18 @@ ALIASES = [
 
 
 def parse_date(value):
+    raw = value.strip()
+    if not raw:
+        raise ValueError('Дата не может быть пустой')
     now = datetime.now(MOSCOW)
-    lowered = value.strip().lower()
+    lowered = raw.lower()
     if lowered == 'now':
         return now.replace(second=0, microsecond=0)
     if lowered in ('today', 'tomorrow'):
         return datetime.combine(now.date() + timedelta(days=lowered == 'tomorrow'), time.min, MOSCOW)
     for fmt in ('%d.%m.%Y %H:%M', '%d.%m.%Y', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
         try:
-            return datetime.strptime(value, fmt).replace(tzinfo=MOSCOW)
+            return datetime.strptime(raw, fmt).replace(tzinfo=MOSCOW)
         except ValueError:
             pass
     raise ValueError('Неверная дата: используйте ДД.ММ.ГГГГ [ЧЧ:ММ], YYYY-MM-DD [HH:MM], today, tomorrow или now')
@@ -39,11 +48,19 @@ def parse_date(value):
 def dates(start=None, end=None, hours=None):
     if end is not None and hours is not None:
         raise ValueError('Укажите --end или --hours, но не оба параметра')
-    start_dt = parse_date(start or 'now')
-    if hours is not None and hours <= 0:
-        raise ValueError('--hours должен быть больше нуля')
-    end_dt = parse_date(end) if end else start_dt + timedelta(hours=hours if hours is not None else 24)
-    if end_dt <= start_dt:
+    start_dt = parse_date('now' if start is None else start)
+    if end is not None:
+        end_dt = parse_date(end)
+    else:
+        if hours is None:
+            hours = 24
+        if not math.isfinite(hours) or hours <= 0:
+            raise ValueError('--hours должен быть конечным числом больше нуля')
+        try:
+            end_dt = start_dt + timedelta(hours=hours)
+        except OverflowError:
+            raise ValueError('Слишком большое значение --hours') from None
+    if end_dt.replace(second=0, microsecond=0) <= start_dt.replace(second=0, microsecond=0):
         raise ValueError('Конец пропуска должен быть позже начала')
     return (start_dt.strftime('%d.%m.%Y %H:%M'), end_dt.strftime('%d.%m.%Y %H:%M'))
 
@@ -58,7 +75,9 @@ def entries(obj):
         for item in obj:
             yield from entries(item)
     elif isinstance(obj, dict):
-        if any(k in obj for k in ('id', 'key', 'value_id')) and any(k in obj for k in ('name', 'title', 'value', 'label')):
+        if (any(k in obj for k in ('id', 'key', 'value_id'))
+                and any(k in obj for k in ('name', 'title', 'value', 'label'))
+                and not any(isinstance(obj.get(c), list) for c in ('data', 'items', 'result'))):
             yield obj
         else:
             for k, v in obj.items():
@@ -81,7 +100,10 @@ def resolve_catalog(response, query, aliases=False):
             key = next((rec[k] for k in ('id', 'key', 'value_id') if k in rec), None)
             name = next((rec[k] for k in ('name', 'title', 'label', 'value') if k in rec), '')
             name_norm = norm(name)
-            if str(key) == str(query) or any(x == name_norm if exact else len(x) >= 3 and (x in name_norm or name_norm in x) for x in queries if name_norm):
+            if str(key) == str(query) or (name_norm and name_norm in queries):
+                return key
+            if not exact and len(name_norm) >= 3 and any(
+                    len(x) >= 3 and (x in name_norm or name_norm in x) for x in queries):
                 return key
     return None
 
@@ -93,14 +115,30 @@ def set_plate(data, plate):
     if parsed:
         data.update(parsed)
     else:
-        data['car_number'] = normalize_plate(plate)
+        data['car_number'] = normalize_other_plate(plate)
         data['car_number_other'] = plate.strip()
 
 
-def make_pass(args, client, account_id):
-    kind = args.type
+def _require_non_empty(value, label):
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f'{label} не может быть пустым')
+    return cleaned
+
+
+def _clean_optional(value, label):
+    return None if value is None else _require_non_empty(value, label)
+
+
+def make_pass(args, client, account_id=None):
+    plate = _clean_optional(args.plate, '--plate')
+    fio = _clean_optional(args.fio, '--fio')
+    delivery = _clean_optional(args.delivery, '--delivery')
+    brand = _clean_optional(args.brand, '--brand')
+    truck_class = _clean_optional(args.truck_class, '--truck-class')
+    kind = args.type.strip().lower() if args.type is not None else None
     if kind is None:
-        kind = 'delivery' if args.delivery else 'car' if args.plate else 'pedestrian' if args.fio else None
+        kind = 'delivery' if delivery else 'car' if plate else 'pedestrian' if fio else None
     if kind is None:
         raise ValueError('Укажите --type или данные --delivery, --plate, --fio')
     try:
@@ -110,32 +148,34 @@ def make_pass(args, client, account_id):
     if kind not in TYPES.values():
         raise ValueError('Неизвестный тип пропуска')
     start, end = dates(args.start, args.end, args.hours)
+    if account_id is None:
+        account_id = (client.session or client.authenticate())['account_id']
     data = dict(ticket_type='1', lc_id=account_id, description='', type=str(kind), date_start=start,
                 date_end=end, comment=args.comment or '', brand=0, type_truck=0,
                 tarif_ticket_id=None, seriaFirst='', transport_number='', seriaSecond='', region='',
-                type_visitor=0, car_number='', car_number_other='', fio=args.fio or '', delivery='',
+                type_visitor=0, car_number='', car_number_other='', fio=fio or '', delivery='',
                 value='', status=0, multi=int(args.multi), show_type_transport=False)
-    if args.plate:
-        set_plate(data, args.plate)
-    if args.delivery:
-        found = resolve_catalog(client.request('getDeliveryTypes'), args.delivery, True)
+    if plate:
+        set_plate(data, plate)
+    if delivery:
+        found = resolve_catalog(client.request('getDeliveryTypes'), delivery, True)
         data['delivery'] = found if found is not None else 0
-        data['value'] = '' if found is not None else args.delivery
-    if args.brand:
-        if args.brand.isdigit():
-            data['brand'] = int(args.brand)
+        data['value'] = '' if found is not None else delivery
+    if brand:
+        if brand.isascii() and brand.isdigit():
+            data['brand'] = int(brand)
         else:
-            found = resolve_catalog(client.request('getBrand2', transport_type=0, bool=False), args.brand)
+            found = resolve_catalog(client.request('getBrand2', transport_type=0, bool=False), brand)
             if found is None:
-                data['comment'] = '; '.join(x for x in (data['comment'], args.brand) if x)
+                data['comment'] = '; '.join(x for x in (data['comment'], brand) if x)
             else:
                 data['brand'] = found
-    if args.truck_class is not None:
-        data['type_truck'] = int(args.truck_class) if args.truck_class.isdigit() else args.truck_class
-    elif kind == 1 or args.cargo:
-        data['type_truck'] = 118
+    if truck_class is not None:
+        data['type_truck'] = int(truck_class) if truck_class.isascii() and truck_class.isdigit() else truck_class
     elif kind == 5:
         data['type_truck'] = 120
+    elif kind == 1 or args.cargo:
+        data['type_truck'] = 118
     data['show_type_transport'] = bool(args.cargo)
     return data
 
@@ -144,38 +184,84 @@ def add_dates(p):
     p.add_argument('--start'); p.add_argument('--end'); p.add_argument('--hours', type=float)
 
 
+class _PassParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        # argparse otherwise treats the literal comment "--json" as an option.
+        args = list(sys.argv[1:] if args is None else args)
+        if '--comment' in self._option_string_actions:
+            limit = args.index('--') if '--' in args else len(args)
+            for i in range(limit - 1, 0, -1):
+                if args[i - 1] == '--comment' and args[i] == '--json':
+                    args[i - 1:i + 1] = ['--comment=--json']
+        return super().parse_known_args(args, namespace)
+
+
+def _add_global_options(p, *, suppress=False):
+    default = argparse.SUPPRESS if suppress else None
+    p.add_argument('--json', action='store_true', default=argparse.SUPPRESS if suppress else False,
+                   help='JSON output')
+    p.add_argument('--config', metavar='PATH', default=default, help='Путь к файлу настроек JSON')
+    p.add_argument('--login', default=default)
+    p.add_argument('--pass-entry', default=default)
+
+
 def parser():
+    common = argparse.ArgumentParser(add_help=False)
+    _add_global_options(common, suppress=True)
     p = argparse.ArgumentParser(prog='inom', description='Личный кабинет INOM')
-    p.add_argument('--json', action='store_true', help='JSON output')
-    p.add_argument('--config', metavar='PATH', help='Путь к файлу настроек JSON')
-    p.add_argument('--login'); p.add_argument('--pass-entry')
+    _add_global_options(p)
+    p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     sub = p.add_subparsers(dest='command', required=True)
-    auth = sub.add_parser('auth').add_subparsers(dest='operation', required=True)
-    auth.add_parser('status'); auth.add_parser('refresh')
-    sub.add_parser('profile')
-    d = sub.add_parser('dict'); d.add_argument('kind', choices=['delivery', 'visitor-types', 'transport-types', 'brands', 'trucks']); d.add_argument('--type', type=int, choices=[1, 5], default=1)
-    passes = sub.add_parser('passes').add_subparsers(dest='operation', required=True)
-    l = passes.add_parser('list'); l.add_argument('--page', type=int, default=1)
-    show = passes.add_parser('show'); show.add_argument('ticket_id')
-    create = passes.add_parser('create')
+
+    def group(name, parser_class=argparse.ArgumentParser):
+        command = sub.add_parser(name, parents=[common])
+        return command.add_subparsers(dest='operation', required=True, parser_class=parser_class)
+
+    auth = group('auth')
+    auth.add_parser('status', parents=[common])
+    auth.add_parser('refresh', parents=[common])
+    sub.add_parser('profile', parents=[common])
+    d = sub.add_parser('dict', parents=[common])
+    d.add_argument('kind', choices=['delivery', 'visitor-types', 'transport-types', 'brands', 'trucks'])
+    d.add_argument('--type', type=int, choices=[1, 5], default=1)
+    passes = group('passes', _PassParser)
+    passes.add_parser('list', parents=[common]).add_argument('--page', type=int, default=1)
+    passes.add_parser('show', parents=[common]).add_argument('ticket_id')
+    create = passes.add_parser('create', parents=[common])
     for opt in ('type', 'delivery', 'plate', 'brand', 'truck-class', 'fio', 'comment'):
         create.add_argument('--' + opt)
-    create.add_argument('--cargo', action='store_true'); create.add_argument('--multi', action='store_true'); create.add_argument('--dry-run', action='store_true'); add_dates(create)
-    rep = passes.add_parser('repeat'); rep.add_argument('ticket_id'); add_dates(rep); rep.add_argument('--plate'); rep.add_argument('--comment'); rep.add_argument('--dry-run', action='store_true')
-    cancel = passes.add_parser('cancel'); cancel.add_argument('ticket_id')
-    visitors = sub.add_parser('visitors').add_subparsers(dest='operation', required=True)
-    for name in ('list', 'quota', 'history'): visitors.add_parser(name)
-    add = visitors.add_parser('add'); add.add_argument('--data', required=True, help='JSON object with visitor details')
-    remove = visitors.add_parser('remove'); remove.add_argument('guest_id')
-    cars = sub.add_parser('cars').add_subparsers(dest='operation', required=True); cars.add_parser('list')
-    bills = sub.add_parser('bills').add_subparsers(dest='operation', required=True)
-    bills.add_parser('list')
-    bills.add_parser('detail').add_argument('bill_id')
-    bills.add_parser('payments')
-    meetings = sub.add_parser('meetings').add_subparsers(dest='operation', required=True)
-    meetings.add_parser('list')
-    news = sub.add_parser('news').add_subparsers(dest='operation', required=True); nl = news.add_parser('list'); nl.add_argument('--limit', type=int, default=10)
+    create.add_argument('--cargo', action='store_true')
+    create.add_argument('--multi', action='store_true')
+    create.add_argument('--dry-run', action='store_true')
+    add_dates(create)
+    rep = passes.add_parser('repeat', parents=[common])
+    rep.add_argument('ticket_id')
+    add_dates(rep)
+    rep.add_argument('--plate')
+    rep.add_argument('--comment')
+    rep.add_argument('--dry-run', action='store_true')
+    passes.add_parser('cancel', parents=[common]).add_argument('ticket_id')
+    visitors = group('visitors')
+    for name in ('list', 'quota', 'history'):
+        visitors.add_parser(name, parents=[common])
+    add = visitors.add_parser('add', parents=[common])
+    add.add_argument('--data', required=True, help='JSON object with visitor details')
+    visitors.add_parser('remove', parents=[common]).add_argument('guest_id')
+    group('cars').add_parser('list', parents=[common])
+    bills = group('bills')
+    bills.add_parser('list', parents=[common])
+    bills.add_parser('detail', parents=[common]).add_argument('bill_id')
+    bills.add_parser('payments', parents=[common])
+    group('meetings').add_parser('list', parents=[common])
+    news = group('news').add_parser('list', parents=[common])
+    news.add_argument('--limit', type=int, default=10)
     return p
+
+
+def _as_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() not in ('', '0', 'false', 'no', 'off')
+    return bool(value)
 
 
 def result_data(response, account_id=None):
@@ -189,9 +275,9 @@ def result_data(response, account_id=None):
             v = entry['Visitor']
             arr = v.get('arrNumber') if isinstance(v.get('arrNumber'), dict) else {}
             return {
-                'ticket_type': str(ticket.get('ticket_type', '1')),
-                'lc_id': ticket.get('lc_id', account_id),
-                'description': '',
+                'ticket_type': str('1' if ticket.get('ticket_type') is None else ticket['ticket_type']),
+                'lc_id': account_id if ticket.get('lc_id') is None else ticket['lc_id'],
+                'description': v.get('description') or '',
                 'type': '' if v.get('type') is None else str(v.get('type')),
                 'date_start': v.get('date_start') or '',
                 'date_end': v.get('date_end') or '',
@@ -208,10 +294,10 @@ def result_data(response, account_id=None):
                 'car_number_other': v.get('car_number_other') or '',
                 'fio': v.get('fio') or '',
                 'delivery': '' if v.get('delivery') is None else v.get('delivery'),
-                'value': '',
+                'value': v.get('value') or '',
                 'status': 0,
                 'multi': 0 if v.get('multi') is None else v.get('multi'),
-                'show_type_transport': False,
+                'show_type_transport': _as_bool(v.get('show_type_transport', False)),
             }
         return dict(entry)
     for key in ('data', 'ticket', 'result'):
@@ -223,9 +309,26 @@ def result_data(response, account_id=None):
     raise ValueError('Не удалось получить данные исходного пропуска для повтора')
 
 
-def ensure_success(response):
-    if isinstance(response, dict) and response.get('success') is False:
-        raise ValueError('API отклонил запрос')
+def _valid_ticket_id(item):
+    if isinstance(item, bool):
+        return False
+    if isinstance(item, int):
+        return item != 0
+    if isinstance(item, str):
+        return item.strip() not in ('', '0')
+    return False
+
+
+def has_ticket_id(value):
+    if isinstance(value, list):
+        return any(has_ticket_id(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ('ticket_id', 'ticket_number', 'number', 'id') and _valid_ticket_id(item):
+                return True
+            if has_ticket_id(item):
+                return True
+    return False
 
 
 def execute(args, client):
@@ -244,50 +347,50 @@ def execute(args, client):
         if args.operation == 'list':
             if args.page < 1: raise ValueError('--page должен быть больше нуля')
             return client.request('TicketsAllNew', page=args.page, type=1, boolListType=False)
-        if args.operation == 'show': return client.request('viewRepeatUpdateTicket', ticket_id=args.ticket_id)
-        if args.operation == 'cancel': return client.request('DeleteTicket', ticket_id=args.ticket_id)
+        if args.operation in ('show', 'cancel', 'repeat'):
+            ticket_id = _require_non_empty(args.ticket_id, 'ticket_id')
+        if args.operation == 'show': return client.request('viewRepeatUpdateTicket', ticket_id=ticket_id)
+        if args.operation == 'cancel': return client.request('DeleteTicket', ticket_id=ticket_id)
         if args.operation == 'create':
-            if not client.session: client.authenticate()
-            data = make_pass(args, client, client.session['account_id'])
+            data = make_pass(args, client)
             if args.dry_run:
-                return {'info': {'action': 'CreateTicketPass', 'token': '[REDACTED]', 'account_id': client.session['account_id'], 'data': data}}
+                return {'info': {'action': 'CreateTicketPass', 'token': '[REDACTED]', 'account_id': data['lc_id'], 'data': data}}
             response = client.request('CreateTicketPass', data=data)
-            ensure_success(response)
             # The list may be the only source of the newly assigned identifier.
-            def has_ticket_id(value):
-                if isinstance(value, dict):
-                    return any(value.get(k) not in (None, '') for k in ('ticket_id', 'ticket_number', 'number', 'id')) or any(has_ticket_id(v) for v in value.values() if isinstance(v, dict))
-                return False
             if has_ticket_id(response):
                 return {'created': response}
             try:
                 latest = client.request('TicketsAllNew', page=1, type=1, boolListType=False)
                 return {'created': response, 'recent_passes': latest}
-            except Exception:
+            except (InomError, OSError):
                 return {'created': response, 'recent_passes': None, 'note': 'Не удалось получить список пропусков после создания'}
         if args.operation == 'repeat':
-            response = client.request('viewRepeatUpdateTicket', ticket_id=args.ticket_id)
-            ensure_success(response)
+            start, end = dates(args.start, args.end, args.hours)
+            plate = _clean_optional(args.plate, '--plate')
+            response = client.request('viewRepeatUpdateTicket', ticket_id=ticket_id)
             account_id = client.session['account_id'] if client.session else None
             data = result_data(response, account_id=account_id)
-            data['date_start'], data['date_end'] = dates(args.start, args.end, args.hours)
-            if args.plate: set_plate(data, args.plate)
+            data['date_start'], data['date_end'] = start, end
+            if plate: set_plate(data, plate)
             if args.comment is not None: data['comment'] = args.comment
             if args.dry_run:
-                return {'info': {'action': 'repeatTicket', 'token': '[REDACTED]', 'account_id': account_id, 'data': data, 'ticket_id': args.ticket_id}}
-            return client.request('repeatTicket', data=data, ticket_id=args.ticket_id)
+                return {'info': {'action': 'repeatTicket', 'token': '[REDACTED]', 'account_id': account_id, 'data': data, 'ticket_id': ticket_id}}
+            return client.request('repeatTicket', data=data, ticket_id=ticket_id)
     if args.command == 'visitors':
         actions = {'list': 'getVisitors', 'quota': 'getAllowVisitors', 'history': 'getHistoryVisitors', 'remove': 'deleteVisitors'}
         if args.operation == 'add':
             try: data = json.loads(args.data)
             except json.JSONDecodeError: raise ValueError('--data должен содержать JSON-объект') from None
             if not isinstance(data, dict): raise ValueError('--data должен содержать JSON-объект')
-            check = client.request('postVisitorsCheckData', data=data); ensure_success(check)
+            client.request('postVisitorsCheckData', data=data)
             return client.request('postVisitorsCreate', data=data)
-        return client.request(actions[args.operation], **({'guest_id': args.guest_id} if args.operation == 'remove' else {}))
+        if args.operation == 'remove':
+            return client.request(actions['remove'], guest_id=_require_non_empty(args.guest_id, 'guest_id'))
+        return client.request(actions[args.operation])
     if args.command == 'cars': return client.request('getIndexCars')
     if args.command == 'bills':
-        if args.operation == 'detail': return client.request('GetBillDetail', bill_id=args.bill_id)
+        if args.operation == 'detail':
+            return client.request('GetBillDetail', bill_id=_require_non_empty(args.bill_id, 'bill_id'))
         if args.operation == 'payments': return client.request('GetPayments1')
         return client.request('Bills')
     if args.command == 'meetings': return client.request('GetMeetingsNew')
@@ -333,21 +436,30 @@ def display(value, as_json=False):
         print(json.dumps(value, ensure_ascii=False, indent=2) if isinstance(value, list) else value)
 
 
+def _run(argv):
+    args = parser().parse_args(argv)
+    kwargs = {}
+    if args.config is not None: kwargs['config_path'] = args.config
+    if args.login is not None: kwargs['login'] = args.login
+    if args.pass_entry is not None: kwargs['pass_entry'] = args.pass_entry
+    client = InomClient(**kwargs)
+    display(execute(args, client), args.json)
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    # argparse global flags normally only work before the first subcommand.
-    json_flag = '--json' in argv
-    argv = [arg for arg in argv if arg != '--json']
-    p = parser()
-    args = p.parse_args(argv)
-    args.json = json_flag
     try:
-        kwargs = {}
-        if args.config is not None: kwargs['config_path'] = args.config
-        if args.login is not None: kwargs['login'] = args.login
-        if args.pass_entry is not None: kwargs['pass_entry'] = args.pass_entry
-        client = InomClient(**kwargs)
-        display(execute(args, client), args.json)
+        try:
+            _run(argv)
+        finally:
+            # Flush even when argparse exits for --help or --version.
+            try:
+                sys.stdout.flush()
+            except BrokenPipeError:
+                # Prevent a second flush at interpreter shutdown (exit code 120).
+                sys.stdout.close()
+                raise
+        return 0
+    except BrokenPipeError:
         return 0
     except (ValueError, OSError, RuntimeError, InomError) as exc:
         print(f'Ошибка: {exc}', file=sys.stderr)
