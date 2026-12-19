@@ -20,7 +20,7 @@ description: Работай с личным кабинетом INOM через �
 
 | Задача | Команда после `inom` |
 | --- | --- |
-| Профиль или автомобили | `profile`, `cars list` |
+| Профиль или автомобили | `profile`, `cars list`, `cars show 12345`, `cars history [car_id | --plate ...] [--from ...] [--to ...] [--limit 50]` |
 | Найти пропуск и посмотреть его данные | `passes list --page 1`, `passes show 12345` |
 | Проверить доставку, тип посетителя, транспорт, марку, класс грузовика | `dict delivery`, `dict visitor-types`, `dict transport-types`, `dict brands`, `dict trucks --type 1` или `--type 5` |
 | Посетители и доступный лимит | `visitors list`, `visitors history`, `visitors quota` |

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib import error, request
@@ -546,7 +546,8 @@ class CLITests(unittest.TestCase):
                      ['passes', 'repeat', '123', '--plate', ' '],
                      ['passes', 'repeat', '123', '--end', ''],
                      ['passes', 'repeat', ''], ['passes', 'show', ' '], ['passes', 'cancel', ''],
-                     ['visitors', 'remove', '  '], ['bills', 'detail', '']):
+                     ['visitors', 'remove', '  '], ['bills', 'detail', ''],
+                     ['cars', 'show', ' '], ['cars', 'history', ' ']):
             with self.subTest(args=args):
                 with self.assertRaises(ValueError):
                     self.run_cli(*args)
@@ -740,6 +741,7 @@ class CLITests(unittest.TestCase):
     def test_cars_and_visitors_commands_forward_requests(self):
         for args, expected in (
             (['cars', 'list'], call('getIndexCars')),
+            (['cars', 'show', '12345'], call('getViewCars', id='12345')),
             (['visitors', 'list'], call('getVisitors')),
             (['visitors', 'quota'], call('getAllowVisitors')),
             (['visitors', 'history'], call('getHistoryVisitors')),
@@ -749,6 +751,311 @@ class CLITests(unittest.TestCase):
                 self.client.request.reset_mock()
                 self.assertIs(self.run_cli(*args), self.client.request.return_value)
                 self.assertEqual(self.client.request.call_args_list, [expected])
+
+    def test_cars_history_validation_fails_before_auth_and_requests(self):
+        self.client.session = None
+        for args in (
+            ['cars', 'history', '12345', '--plate', 'А123ВС777'],
+            ['cars', 'history', ' '],
+            ['cars', 'history', '--plate', '   '],
+            ['cars', 'history', '--plate=---'],
+            ['cars', 'history', '--plate', '-'],
+            ['cars', 'history', '--limit', '-1'],
+            ['cars', 'history', '--from', ''],
+            ['cars', 'history', '--to', '   '],
+            ['cars', 'history', '--from', 'not-a-date'],
+            ['cars', 'history', '--to', '2030-99-99'],
+            ['cars', 'history', '--from', '2030-05-10', '--to', '2030-05-09'],
+            ['cars', 'history', '--from', '2030-05-10 12:00', '--to', '2030-05-10 11:59'],
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    self.run_cli(*args)
+                self.client.authenticate.assert_not_called()
+                self.client.request.assert_not_called()
+
+    def test_cars_history_by_id_normalizes_and_orders_entries(self):
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{
+                'transportInfo': {'id': 12345, 'brand': 'TestBrand', 'modelName': 'ModelX', 'number': 'А123ВС777'},
+                'transportEntriesHistory': [
+                    {'date': '10.12.2030', 'time': '09:15', 'status': 'Покинул территорию'},
+                    {'date': 'bad-date', 'time': '12:00', 'status': 'Неизвестно'},
+                    {'date': '12.12.2030', 'time': '20:42', 'status': 'На территории'},
+                    {'date': '', 'time': '', 'status': 'Без даты'},
+                ],
+            }],
+        }
+        result = self.run_cli('cars', 'history', '12345')
+        self.client.request.assert_called_once_with('getViewCars', id='12345')
+        self.assertEqual([item['date'] for item in result], ['12.12.2030', '10.12.2030', 'bad-date', ''])
+        self.assertEqual(result[0], {
+            'date': '12.12.2030',
+            'time': '20:42',
+            'timestamp': '2030-12-12T20:42:00+03:00',
+            'status': 'На территории',
+            'car_id': 12345,
+            'number': 'А123ВС777',
+            'car': 'TestBrand ModelX',
+        })
+        self.assertIsNone(result[2]['timestamp'])
+        self.assertIsNone(result[3]['timestamp'])
+
+    def test_cars_history_all_cars_merges_and_handles_empty_list(self):
+        self.client.request.side_effect = [
+            {'success': True, 'data': [
+                {'id': 101, 'brand': 'BrandA', 'modelName': 'M1', 'number': 'А001ВС77'},
+                {'id': 102, 'brand': 'BrandB', 'modelName': 'M2', 'number': 'Е002КМ777'},
+            ]},
+            {'success': True, 'data': [{
+                'transportInfo': {'id': 101, 'brand': 'BrandA', 'modelName': 'M1', 'number': 'А001ВС77'},
+                'transportEntriesHistory': [
+                    {'date': '05.05.2030', 'time': '08:00', 'status': 'На территории'},
+                    {'date': '01.05.2030', 'time': '10:00', 'status': 'Покинул территорию'},
+                ],
+            }]},
+            {'success': True, 'data': [{
+                'transportInfo': {'id': 102, 'brand': 'BrandB', 'modelName': 'M2', 'number': 'Е002КМ777'},
+                'transportEntriesHistory': [
+                    {'date': '05.05.2030', 'time': '12:30', 'status': 'На территории'},
+                ],
+            }]},
+        ]
+        result = self.run_cli('cars', 'history')
+        self.assertEqual(self.client.request.call_args_list, [
+            call('getIndexCars'),
+            call('getViewCars', id=101),
+            call('getViewCars', id=102),
+        ])
+        self.assertEqual([(r['car_id'], r['date'], r['time']) for r in result], [
+            (102, '05.05.2030', '12:30'),
+            (101, '05.05.2030', '08:00'),
+            (101, '01.05.2030', '10:00'),
+        ])
+
+        self.client.request.side_effect = None
+        self.client.request.return_value = {'success': True, 'data': []}
+        self.assertEqual(self.run_cli('cars', 'history'), [])
+
+    def test_cars_history_matches_plate_and_rejects_unknown(self):
+        cars_response = {'success': True, 'data': [
+            {'id': 201, 'brand': 'RuCar', 'modelName': 'One', 'number': 'А123ВС777'},
+            {'id': 202, 'brand': 'Foreign', 'modelName': 'Two', 'number': 'DE123AB'},
+        ]}
+        self.client.request.side_effect = [
+            cars_response,
+            {'success': True, 'data': [{
+                'transportInfo': {'id': 201, 'brand': 'RuCar', 'modelName': 'One', 'number': 'А123ВС777'},
+                'transportEntriesHistory': [{'date': '01.05.2030', 'time': '10:00', 'status': 'На территории'}],
+            }]},
+        ]
+        result = self.run_cli('cars', 'history', '--plate', 'a 123 bc-777')
+        self.assertEqual(self.client.request.call_args_list, [call('getIndexCars'), call('getViewCars', id=201)])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['car_id'], 201)
+
+        self.client.request.reset_mock()
+        self.client.request.side_effect = [
+            cars_response,
+            {'success': True, 'data': [{
+                'transportInfo': {'id': 202, 'brand': 'Foreign', 'modelName': 'Two', 'number': 'DE123AB'},
+                'transportEntriesHistory': [{'date': '02.05.2030', 'time': '11:00', 'status': 'На территории'}],
+            }]},
+        ]
+        result = self.run_cli('cars', 'history', '--plate', 'de - 123 - ab')
+        self.assertEqual(self.client.request.call_args_list, [call('getIndexCars'), call('getViewCars', id=202)])
+        self.assertEqual(result[0]['car_id'], 202)
+
+        self.client.request.side_effect = None
+        self.client.request.return_value = cars_response
+        with self.assertRaisesRegex(ValueError, 'не найден'):
+            self.run_cli('cars', 'history', '--plate', 'Х999УУ99')
+
+    def test_cars_history_filters_dates_and_applies_limits(self):
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{
+                'transportInfo': {'id': 301, 'brand': 'Test', 'modelName': 'Car', 'number': 'А123ВС77'},
+                'transportEntriesHistory': [
+                    {'date': '13.12.2026', 'time': '00:00', 'status': 'На территории'},
+                    {'date': '12.12.2026', 'time': '23:59', 'status': 'На территории'},
+                    {'date': '12.12.2026', 'time': '10:30', 'status': 'Покинул территорию'},
+                    {'date': '11.12.2026', 'time': '23:59', 'status': 'На территории'},
+                    {'date': 'invalid', 'time': '10:00', 'status': 'На территории'},
+                ],
+            }],
+        }
+        date_filtered = self.run_cli('cars', 'history', '301', '--from', '2026-12-12', '--to', '2026-12-12')
+        self.assertEqual([(r['date'], r['time']) for r in date_filtered], [
+            ('12.12.2026', '23:59'),
+            ('12.12.2026', '10:30'),
+        ])
+
+        time_filtered = self.run_cli('cars', 'history', '301', '--from', '2026-12-12 10:30', '--to', '2026-12-12 23:00')
+        self.assertEqual([(r['date'], r['time']) for r in time_filtered], [('12.12.2026', '10:30')])
+
+        many_entries = [
+            {'date': '01.05.2030', 'time': f'{i // 60:02d}:{i % 60:02d}', 'status': 'На территории'}
+            for i in range(55)
+        ]
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{'transportInfo': {'id': 301}, 'transportEntriesHistory': many_entries}],
+        }
+        self.assertEqual(len(self.run_cli('cars', 'history', '301')), 50)
+        self.assertEqual(len(self.run_cli('cars', 'history', '301', '--limit', '2')), 2)
+        self.assertEqual(self.run_cli('cars', 'history', '301', '--limit', '0'), [])
+
+    def test_cars_history_rejects_malformed_index_and_view_responses(self):
+        for bad_index in (None, {}, {'data': None}, {'data': 'bad'}):
+            with self.subTest(bad_index=bad_index):
+                self.client.request.return_value = bad_index
+                with self.assertRaisesRegex(ValueError, 'Неожиданный ответ API'):
+                    self.run_cli('cars', 'history')
+
+        for bad_view in (None, {}, {'data': 'bad'}, {'data': ['bad']}):
+            with self.subTest(bad_view=bad_view):
+                self.client.request.return_value = bad_view
+                with self.assertRaisesRegex(ValueError, 'Неожиданный ответ API'):
+                    self.run_cli('cars', 'history', '12345')
+
+        self.client.request.return_value = {'success': True, 'data': []}
+        self.assertEqual(self.run_cli('cars', 'history', '12345'), [])
+
+        self.client.request.return_value = {
+            'success': True,
+            'data': {
+                'transportInfo': {'id': 12345, 'brand': 'OnlyBrand'},
+                'transportEntriesHistory': [{'date': '05.05.2030', 'time': '09:00', 'status': 'На территории'}],
+            },
+        }
+        result = self.run_cli('cars', 'history', '12345')
+        self.assertEqual(result[0]['car'], 'OnlyBrand')
+
+    def test_cars_history_skips_invalid_ids_and_deduplicates_cars(self):
+        cars_response = {'success': True, 'data': [
+            {'id': None, 'number': 'А123ВС777'},
+            {'id': True, 'number': 'А123ВС777'},
+            {'id': False, 'number': 'А123ВС777'},
+            {'id': {}, 'number': 'А123ВС777'},
+            {'id': [], 'number': 'А123ВС777'},
+            {'id': 1.5, 'number': 'А123ВС777'},
+            {'id': '  ', 'number': 'А123ВС777'},
+            {'id': 201, 'brand': 'BrandA', 'modelName': 'M1', 'number': 'А123ВС777'},
+            {'id': '201', 'brand': 'BrandA', 'modelName': 'M1', 'number': 'А123ВС777'},
+            {'id': 202, 'number': 12345},
+            {'id': 203, 'number': '   '},
+            {'id': 204, 'brand': 'BrandB', 'modelName': 'M2', 'number': 'А123ВС777'},
+        ]}
+        view_201 = {'success': True, 'data': [{
+            'transportInfo': {'id': 201, 'brand': 'BrandA', 'modelName': 'M1', 'number': 'А123ВС777'},
+            'transportEntriesHistory': [{'date': '05.05.2030', 'time': '10:00', 'status': 'На территории'}],
+        }]}
+        view_202 = {'success': True, 'data': [{'transportEntriesHistory': 'not-a-list'}]}
+        view_203 = {'success': True, 'data': [{
+            'transportInfo': 'not-a-dict',
+            'transportEntriesHistory': ['not-a-dict', {'date': '04.05.2030', 'time': '', 'status': 'На территории'}],
+        }]}
+        view_204 = {'success': True, 'data': [{
+            'transportInfo': {'id': {}, 'modelName': 'OnlyModel'},
+            'transportEntriesHistory': [{'date': '2030-05-06', 'time': '11:22:33', 'status': 'Покинул территорию'}],
+        }]}
+
+        self.client.request.side_effect = [cars_response, view_201, view_202, view_203, view_204]
+        all_result = self.run_cli('cars', 'history')
+        self.assertEqual(self.client.request.call_args_list, [
+            call('getIndexCars'),
+            call('getViewCars', id=201),
+            call('getViewCars', id=202),
+            call('getViewCars', id=203),
+            call('getViewCars', id=204),
+        ])
+        self.assertEqual([r['car_id'] for r in all_result], [204, 201, 203])
+        self.assertEqual(all_result[0]['car'], 'BrandB OnlyModel')
+        self.assertEqual(all_result[0]['number'], 'А123ВС777')
+        self.assertEqual(all_result[0]['timestamp'], '2030-05-06T11:22:33+03:00')
+        self.assertEqual(all_result[2]['timestamp'], '2030-05-04T00:00:00+03:00')
+
+        self.client.request.reset_mock()
+        self.client.request.side_effect = [cars_response, view_201, view_204]
+        plate_result = self.run_cli('cars', 'history', '--plate', 'А123ВС777')
+        self.assertEqual(self.client.request.call_args_list, [
+            call('getIndexCars'),
+            call('getViewCars', id=201),
+            call('getViewCars', id=204),
+        ])
+        self.assertEqual([r['car_id'] for r in plate_result], [204, 201])
+
+    def test_cars_history_to_bound_includes_seconds_and_single_bounds_work(self):
+        from inom_cli.cli import MOSCOW
+        frozen_now = datetime(2026, 12, 12, 14, 30, 45, tzinfo=MOSCOW)
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen_now if tz is None else frozen_now.astimezone(tz)
+
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{
+                'transportInfo': {'id': 301, 'number': 'А123ВС77'},
+                'transportEntriesHistory': [
+                    {'date': '12.12.2026', 'time': '23:59:59', 'status': 'На территории'},
+                    {'date': '12.12.2026', 'time': '14:31:00', 'status': 'На территории'},
+                    {'date': '12.12.2026', 'time': '14:30:45', 'status': 'На территории'},
+                    {'date': '12.12.2026', 'time': '14:30:20', 'status': 'Покинул территорию'},
+                    {'date': '11.12.2026', 'time': '08:00', 'status': 'На территории'},
+                ],
+            }],
+        }
+        with patch('inom_cli.cli.datetime', _FrozenDatetime):
+            to_now = self.run_cli('cars', 'history', '301', '--to', 'now')
+        self.assertEqual([r['time'] for r in to_now], ['14:30:45', '14:30:20', '08:00'])
+
+        to_minute = self.run_cli('cars', 'history', '301', '--to', '2026-12-12 14:30')
+        self.assertEqual([r['time'] for r in to_minute], ['14:30:45', '14:30:20', '08:00'])
+
+        to_day = self.run_cli('cars', 'history', '301', '--to', '2026-12-12')
+        self.assertEqual([r['time'] for r in to_day], ['23:59:59', '14:31:00', '14:30:45', '14:30:20', '08:00'])
+
+        from_only = self.run_cli('cars', 'history', '301', '--from', '2026-12-12 14:31')
+        self.assertEqual([r['time'] for r in from_only], ['23:59:59', '14:31:00'])
+
+    def test_cars_history_end_to_end_display_output(self):
+        self.client.request.return_value = {
+            'success': True,
+            'data': [{
+                'transportInfo': {'id': 12345, 'brand': 'TestBrand', 'modelName': 'ModelX', 'number': 'А123ВС777'},
+                'transportEntriesHistory': [
+                    {'date': '12.12.2030', 'time': '20:42', 'status': 'На территории'},
+                ],
+            }],
+        }
+        with patch('inom_cli.cli.InomClient', return_value=self.client), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(['cars', 'history', '12345', '--json']), 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]['car_id'], 12345)
+
+        with patch('inom_cli.cli.InomClient', return_value=self.client), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(['cars', 'history', '12345']), 0)
+        parsed_text = json.loads(out.getvalue())
+        self.assertEqual(parsed_text, parsed)
+
+    def test_cars_commands_accept_global_json_flag_before_and_after(self):
+        for argv in (
+            ['--json', 'cars', 'show', '12345'],
+            ['cars', 'show', '12345', '--json'],
+            ['--json', 'cars', 'history', '12345'],
+            ['cars', 'history', '12345', '--json'],
+        ):
+            with self.subTest(argv=argv):
+                self.client.request.return_value = {'success': True, 'data': [{'transportInfo': {'id': 12345}, 'transportEntriesHistory': []}]}
+                with patch('inom_cli.cli.InomClient', return_value=self.client), \
+                        patch('inom_cli.cli.display') as display:
+                    self.assertEqual(main(argv), 0)
+                    self.assertTrue(display.call_args.args[1])
 
     def test_visitors_add_rejects_invalid_json_and_failed_check_blocks_create(self):
         for payload in ('{invalid', '[]'):

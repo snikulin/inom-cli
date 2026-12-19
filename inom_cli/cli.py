@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import __version__
 from .api import InomClient, InomError
-from .plates import normalize_other_plate, parse_plate
+from .plates import normalize_other_plate, normalize_plate, parse_plate
 
 try:
     MOSCOW = ZoneInfo('Europe/Moscow')
@@ -247,7 +247,15 @@ def parser():
     add = visitors.add_parser('add', parents=[common])
     add.add_argument('--data', required=True, help='JSON object with visitor details')
     visitors.add_parser('remove', parents=[common]).add_argument('guest_id')
-    group('cars').add_parser('list', parents=[common])
+    cars = group('cars')
+    cars.add_parser('list', parents=[common])
+    cars.add_parser('show', parents=[common]).add_argument('car_id')
+    cars_history = cars.add_parser('history', parents=[common])
+    cars_history.add_argument('car_id', nargs='?')
+    cars_history.add_argument('--plate')
+    cars_history.add_argument('--from', dest='date_from')
+    cars_history.add_argument('--to', dest='date_to')
+    cars_history.add_argument('--limit', type=int, default=50)
     bills = group('bills')
     bills.add_parser('list', parents=[common])
     bills.add_parser('detail', parents=[common]).add_argument('bill_id')
@@ -331,6 +339,163 @@ def has_ticket_id(value):
     return False
 
 
+def _parse_history_bound(value, *, end_of_day=False):
+    dt = parse_date(value)
+    if end_of_day:
+        raw = value.strip()
+        date_only = raw.lower() != 'now' and ':' not in raw
+        if date_only:
+            return dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt.replace(second=59, microsecond=999999)
+    return dt
+
+
+def _plate_matches(query, candidate):
+    if not isinstance(candidate, str):
+        return False
+    q = normalize_plate(query)
+    return bool(q) and q == normalize_plate(candidate)
+
+
+def _parse_entry_timestamp(date_str, time_str):
+    if date_str and time_str:
+        combined = f'{date_str} {time_str}'
+        for fmt in ('%d.%m.%Y %H:%M:%S', '%d.%m.%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M'):
+            try:
+                return datetime.strptime(combined, fmt).replace(tzinfo=MOSCOW)
+            except ValueError:
+                pass
+    elif date_str:
+        for fmt in ('%d.%m.%Y', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(date_str, fmt).replace(tzinfo=MOSCOW)
+            except ValueError:
+                pass
+    return None
+
+
+def _car_view_record(response):
+    if not isinstance(response, dict):
+        raise ValueError('Неожиданный ответ API: отсутствуют данные автомобиля')
+    raw = response.get('data')
+    if isinstance(raw, list):
+        if not raw:
+            return None
+        if isinstance(raw[0], dict):
+            return raw[0]
+    if isinstance(raw, dict):
+        return raw
+    raise ValueError('Неожиданный ответ API: отсутствуют данные автомобиля')
+
+
+def _extract_car_list(response):
+    raw = response.get('data') if isinstance(response, dict) else response
+    if not isinstance(raw, list):
+        raise ValueError('Неожиданный ответ API: отсутствуют данные автомобилей')
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _valid_car_id(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
+
+
+def _resolve_car_targets(client, car_id, plate):
+    if car_id is not None:
+        return [(car_id, {})]
+    cars = _extract_car_list(client.request('getIndexCars'))
+    if plate is not None:
+        selected = [c for c in cars if _plate_matches(plate, c.get('number')) and _valid_car_id(c.get('id'))]
+        if not selected:
+            raise ValueError(f'Автомобиль с номером {plate} не найден')
+    else:
+        selected = [c for c in cars if _valid_car_id(c.get('id'))]
+    targets = []
+    seen = set()
+    for car in selected:
+        key = str(car['id']).strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append((car['id'], car))
+    return targets
+
+
+def _car_history_entries(record, fallback_car, target_id):
+    info = record.get('transportInfo') if isinstance(record.get('transportInfo'), dict) else {}
+    if _valid_car_id(info.get('id')):
+        resolved_id = info['id']
+    elif _valid_car_id(fallback_car.get('id')):
+        resolved_id = fallback_car['id']
+    else:
+        resolved_id = target_id
+    number = str(info.get('number') or fallback_car.get('number') or '').strip()
+    brand = str(info.get('brand') or fallback_car.get('brand') or '').strip()
+    model = str(info.get('modelName') or fallback_car.get('modelName') or '').strip()
+    car_label = ' '.join(p for p in (brand, model) if p)
+    history = record.get('transportEntriesHistory')
+    if not isinstance(history, list):
+        return
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        date_str = str(item.get('date') or '').strip()
+        time_str = str(item.get('time') or '').strip()
+        status = str(item.get('status') or '').strip()
+        dt = _parse_entry_timestamp(date_str, time_str)
+        yield dt, {
+            'date': date_str,
+            'time': time_str,
+            'timestamp': dt.isoformat() if dt is not None else None,
+            'status': status,
+            'car_id': resolved_id,
+            'number': number,
+            'car': car_label,
+        }
+
+
+def _cars_history(args, client):
+    car_id = _clean_optional(args.car_id, 'car_id')
+    plate = _clean_optional(args.plate, '--plate')
+    if car_id is not None and plate is not None:
+        raise ValueError('Укажите car_id или --plate, но не оба параметра')
+    if plate is not None and not normalize_plate(plate):
+        raise ValueError('--plate должен содержать буквы или цифры')
+    if args.limit < 0:
+        raise ValueError('--limit не может быть отрицательным')
+    from_dt = _parse_history_bound(args.date_from) if args.date_from is not None else None
+    to_dt = _parse_history_bound(args.date_to, end_of_day=True) if args.date_to is not None else None
+    if from_dt is not None and to_dt is not None and from_dt > to_dt:
+        raise ValueError('Начальная дата (--from) не может быть позже конечной (--to)')
+
+    targets = _resolve_car_targets(client, car_id, plate)
+    collected = []
+    idx = 0
+    for target_id, fallback_car in targets:
+        record = _car_view_record(client.request('getViewCars', id=target_id))
+        if record is None:
+            continue
+        for dt, entry in _car_history_entries(record, fallback_car, target_id):
+            if from_dt is not None or to_dt is not None:
+                if dt is None:
+                    continue
+                if from_dt is not None and dt < from_dt:
+                    continue
+                if to_dt is not None and dt > to_dt:
+                    continue
+            sort_key = (0, -dt.timestamp(), idx) if dt is not None else (1, 0.0, idx)
+            collected.append((sort_key, entry))
+            idx += 1
+
+    collected.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in collected][:args.limit]
+
+
 def execute(args, client):
     if args.command == 'auth':
         if args.operation == 'refresh':
@@ -387,7 +552,12 @@ def execute(args, client):
         if args.operation == 'remove':
             return client.request(actions['remove'], guest_id=_require_non_empty(args.guest_id, 'guest_id'))
         return client.request(actions[args.operation])
-    if args.command == 'cars': return client.request('getIndexCars')
+    if args.command == 'cars':
+        if args.operation == 'show':
+            return client.request('getViewCars', id=_require_non_empty(args.car_id, 'car_id'))
+        if args.operation == 'history':
+            return _cars_history(args, client)
+        return client.request('getIndexCars')
     if args.command == 'bills':
         if args.operation == 'detail':
             return client.request('GetBillDetail', bill_id=_require_non_empty(args.bill_id, 'bill_id'))
